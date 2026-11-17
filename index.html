@@ -103,6 +103,20 @@ section.panel h2{
 .type-card h3{margin:0 0 4px; font-size:14.5px; font-weight:600;}
 .type-card p{margin:0; color:var(--ink-dim); font-size:12px; line-height:1.4;}
 
+/* ---------- real-world location picker ---------- */
+.real-panel{display:none; margin-top:14px; padding:14px; border:1px solid var(--cyan-dim); border-radius:11px; background:#0d1118;}
+.real-panel .row{display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px;}
+.real-panel input{background:#0a0d12; border:1px solid var(--line); color:var(--ink); border-radius:8px; padding:8px 10px; font-family:var(--mono); font-size:13px;}
+.real-panel input:focus{outline:none; border-color:var(--cyan);}
+.real-panel input.grow{flex:1; min-width:200px;}
+.real-panel input.num{width:118px;}
+.real-panel label{font-size:12px; color:var(--ink-dim); display:flex; gap:6px; align-items:center;}
+.real-panel button{font-family:var(--sans); font-size:12.5px; font-weight:600; color:var(--ink); background:#171e29; border:1px solid var(--line); border-radius:8px; padding:8px 12px; cursor:pointer;}
+.real-panel button:hover{border-color:var(--cyan);}
+.real-panel button.on{border-color:var(--cyan); background:rgba(47,216,255,.08); color:var(--cyan);}
+.real-note{color:var(--ink-faint); font-size:11.5px; line-height:1.5;}
+#realStatus{min-height:16px; margin:-2px 0 10px; font-size:12px; color:var(--ink-dim);}
+
 /* ---------- map cards ---------- */
 .maps{display:flex; flex-direction:column; gap:12px;}
 .map-card{
@@ -246,6 +260,13 @@ button.launch:focus-visible{outline:2px solid var(--amber); outline-offset:2px;}
       <section class="panel">
         <h2>3. Training ground</h2>
         <div class="maps" id="mapList"></div>
+        <div class="real-panel" id="realPanel">
+          <div class="row"><input id="realSearch" class="grow" type="text" placeholder="Search any place, e.g. Eiffel Tower, Paris" autocomplete="off"><button id="realSearchBtn" type="button">Search</button></div>
+          <div id="realStatus"></div>
+          <div class="row" id="realPresets"></div>
+          <div class="row"><label>Latitude <input id="realLat" class="num" type="text" inputmode="decimal"></label><label>Longitude <input id="realLon" class="num" type="text" inputmode="decimal"></label></div>
+          <div class="real-note">When you launch, the simulator downloads live elevation (AWS Terrain Tiles), satellite imagery (Esri) and buildings (OpenStreetMap) for an 800 m &times; 800 m area around this point. It needs an internet connection and takes a few seconds. Map data &copy; its providers.</div>
+        </div>
       </section>
     </div>
   </div>
@@ -276,6 +297,10 @@ button.launch:focus-visible{outline:2px solid var(--amber); outline-offset:2px;}
       desc:'Flat open field with long sightlines. Low obstacles — good for tuning a new build.',
       best:'Any size, incl. 13\u201320\u2033',
       thumb:'<rect width="120" height="70" fill="#0c1016"/><rect y="48" width="120" height="22" fill="#171f14"/><circle cx="60" cy="50" r="3" fill="#2fd8ff"/><circle cx="30" cy="50" r="1.4" fill="#4a5a3f"/><circle cx="92" cy="50" r="1.4" fill="#4a5a3f"/>' },
+    { id:'real', name:'Real World', diff:3,
+      desc:'A real place: actual terrain elevation, satellite imagery and OpenStreetMap buildings. Search any location or pick a preset. Needs internet.',
+      best:'Any drone type',
+      thumb:'<rect width="120" height="70" fill="#1b2a22"/><path d="M0 42 L30 32 L55 40 L80 24 L120 34 V70 H0Z" fill="#2c4a3a"/><rect x="18" y="44" width="8" height="10" fill="#8f9bb0"/><rect x="32" y="40" width="10" height="14" fill="#a3adbd"/><rect x="50" y="46" width="7" height="8" fill="#8f9bb0"/><rect x="68" y="38" width="12" height="16" fill="#b5bfcd"/><rect x="90" y="45" width="9" height="9" fill="#8f9bb0"/><path d="M0 60 L120 54" stroke="#ffd25a" stroke-width="1.2"/><circle cx="98" cy="14" r="5" fill="none" stroke="#2fd8ff" stroke-width="1.4"/><path d="M98 9 V19 M93 14 H103" stroke="#2fd8ff" stroke-width="1"/>' },
     { id:'kamikaze', name:'Kamikaze Strike Course', diff:4,
       desc:'Fast-moving vehicles, people on foot, and obstacles — live-target attack-run practice for FPV kamikaze drones.',
       best:'7\u20139\u2033 racing/kamikaze builds',
@@ -302,7 +327,8 @@ button.launch:focus-visible{outline:2px solid var(--amber); outline-offset:2px;}
     selectedMap = id;
     Array.prototype.forEach.call(mapList.children, function(c){ c.classList.toggle('active', c.dataset.id === id); });
     var m = MAPS.filter(function(x){ return x.id===id; })[0];
-    document.getElementById('sumMap').textContent = m.name;
+    document.getElementById('realPanel').style.display = id === 'real' ? 'block' : 'none';
+    document.getElementById('sumMap').textContent = id === 'real' ? 'Real World' + (realLoc.place ? ' (' + realLoc.place + ')' : '') : m.name;
     save();
   }
 
@@ -356,6 +382,59 @@ button.launch:focus-visible{outline:2px solid var(--amber); outline-offset:2px;}
     save();
   }
   slider.addEventListener('input', updateSlider);
+
+  /* ---------------- real-world location ---------------- */
+  var PRESETS = [
+    { name:'New York \u00b7 Midtown',       lat:40.7580,  lon:-73.9855 },
+    { name:'Dubai \u00b7 Marina',           lat:25.0805,  lon:55.1403 },
+    { name:'London \u00b7 Canary Wharf',    lat:51.5054,  lon:-0.0235 },
+    { name:'Tokyo \u00b7 Shibuya',          lat:35.6595,  lon:139.7005 },
+    { name:'Sydney \u00b7 Harbour',         lat:-33.8568, lon:151.2153 },
+    { name:'Grand Canyon (terrain only)',   lat:36.1069,  lon:-112.1129 }
+  ];
+  var realLoc = { lat:PRESETS[0].lat, lon:PRESETS[0].lon, place:PRESETS[0].name };
+  var latEl = document.getElementById('realLat'), lonEl = document.getElementById('realLon');
+  var searchEl = document.getElementById('realSearch'), statusEl = document.getElementById('realStatus');
+  var presetBox = document.getElementById('realPresets');
+  function validCoords(la, lo){ return isFinite(la) && isFinite(lo) && Math.abs(la) <= 80 && Math.abs(lo) <= 180; }
+  function refreshReal(){
+    latEl.value = realLoc.lat.toFixed(5); lonEl.value = realLoc.lon.toFixed(5);
+    Array.prototype.forEach.call(presetBox.children, function(b){ b.classList.toggle('on', b.textContent === realLoc.place); });
+    if (selectedMap === 'real') document.getElementById('sumMap').textContent = 'Real World' + (realLoc.place ? ' (' + realLoc.place + ')' : '');
+  }
+  function setRealLoc(lat, lon, place){ realLoc = { lat:lat, lon:lon, place:place || '' }; refreshReal(); save(); }
+  PRESETS.forEach(function(p){
+    var b = document.createElement('button');
+    b.type = 'button'; b.textContent = p.name;
+    b.addEventListener('click', function(){ setRealLoc(p.lat, p.lon, p.name); statusEl.textContent = ''; });
+    presetBox.appendChild(b);
+  });
+  function onCoordInput(){
+    var la = parseFloat(latEl.value), lo = parseFloat(lonEl.value);
+    if (validCoords(la, lo)) { realLoc = { lat:la, lon:lo, place:'' }; statusEl.textContent = ''; save();
+      Array.prototype.forEach.call(presetBox.children, function(b){ b.classList.remove('on'); });
+      if (selectedMap === 'real') document.getElementById('sumMap').textContent = 'Real World'; }
+    else statusEl.textContent = 'Latitude must be -80 to 80 and longitude -180 to 180.';
+  }
+  latEl.addEventListener('input', onCoordInput); lonEl.addEventListener('input', onCoordInput);
+  function doSearch(){
+    var q = (searchEl.value || '').trim();
+    if (!q) { statusEl.textContent = 'Type a place name first.'; return; }
+    statusEl.textContent = 'Searching\u2026';
+    fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&q=' + encodeURIComponent(q))
+      .then(function(r){ if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function(list){
+        if (!list || !list.length) { statusEl.textContent = 'No match found. Try a more specific name, or enter coordinates.'; return; }
+        var hit = list[0], la = parseFloat(hit.lat), lo = parseFloat(hit.lon);
+        if (!validCoords(la, lo)) { statusEl.textContent = 'That place is outside the supported range (latitude -80 to 80).'; return; }
+        var name = String(hit.display_name || q).split(',').slice(0, 2).join(',').trim();
+        setRealLoc(la, lo, name);
+        statusEl.textContent = 'Found: ' + name;
+      })
+      .catch(function(){ statusEl.textContent = 'Search failed (no internet?). You can still enter latitude and longitude by hand.'; });
+  }
+  document.getElementById('realSearchBtn').addEventListener('click', doSearch);
+  searchEl.addEventListener('keydown', function(e){ if (e.key === 'Enter') doSearch(); });
 
   /* ---------------- drone type ---------------- */
   // Matches DRONE_TYPES in the simulator exactly: each type picks a motor/battery preset there.
@@ -413,7 +492,7 @@ button.launch:focus-visible{outline:2px solid var(--amber); outline-offset:2px;}
     try {
       localStorage.setItem('missionControl', JSON.stringify({
         callsign: callsignEl.value, hours: hoursEl.value, missions: missionsEl.value,
-        gates: gatesEl.value, crashes: crashesEl.value, map: selectedMap, prop: slider.value, type: selectedType
+        gates: gatesEl.value, crashes: crashesEl.value, map: selectedMap, prop: slider.value, type: selectedType, real: realLoc
       }));
     } catch(e){ /* storage unavailable -- selections still work for this session */ }
   }
@@ -430,6 +509,7 @@ button.launch:focus-visible{outline:2px solid var(--amber); outline-offset:2px;}
       if (d.crashes!=null) crashesEl.value = d.crashes;
       if (d.prop) slider.value = d.prop;
       if (d.map) selectedMap = d.map;
+      if (d.real && validCoords(parseFloat(d.real.lat), parseFloat(d.real.lon))) realLoc = { lat:parseFloat(d.real.lat), lon:parseFloat(d.real.lon), place:String(d.real.place || '') };
       if (d.type) selectedType = d.type;
     } catch(e){ /* ignore corrupt saved state */ }
   }
@@ -470,6 +550,19 @@ button.launch:focus-visible{outline:2px solid var(--amber); outline-offset:2px;}
     var query = 'pilot=' + encodeURIComponent(callsign) + '&map=' + selectedMap + '&props=' + slider.value +
       '&type=' + selectedType + '&return=' + encodeURIComponent(returnTo);
     var toast = document.getElementById('toast');
+    if (selectedMap === 'real') {
+      // The boxes are what the pilot can see, so they are the truth at launch time. (Reading the stored
+      // location instead would silently launch an OLD place while the boxes show something else.)
+      var la = parseFloat(latEl.value), lo = parseFloat(lonEl.value);
+      if (!validCoords(la, lo)) {
+        toast.innerHTML = 'Enter a valid latitude (-80 to 80) and longitude (-180 to 180) for the Real World map first.';
+        toast.classList.add('show'); clearTimeout(toast._t);
+        toast._t = setTimeout(function(){ toast.classList.remove('show'); }, 5000);
+        return;
+      }
+      var sameSpot = Math.abs(la - realLoc.lat) < 1e-4 && Math.abs(lo - realLoc.lon) < 1e-4;
+      query += '&lat=' + la.toFixed(5) + '&lon=' + lo.toFixed(5) + '&place=' + encodeURIComponent(sameSpot ? (realLoc.place || '') : '');
+    }
     if (SIMULATOR_URL) {
       var opened = window.open(SIMULATOR_URL + '?' + query, '_blank');
       if (opened) {
@@ -498,6 +591,7 @@ button.launch:focus-visible{outline:2px solid var(--amber); outline-offset:2px;}
 
   /* ---------------- init ---------------- */
   load();
+  refreshReal();
   selectMap(selectedMap);
   selectType(selectedType);
   updateSlider();

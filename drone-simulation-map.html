@@ -287,12 +287,289 @@ function fbm2(x, y) {
        + noise2(x * 0.13 + 7, y * 0.13 + 91) * 0.15;
 }
 
+/* ===== REAL-WORLD MAP DATA (begin) =====
+ * Builds a map of a real place from free public data, fetched by the PLAYER'S browser at launch:
+ *   - elevation:  AWS "Terrain Tiles" (Terrarium-encoded PNG, derived from SRTM and other sources)
+ *   - buildings:  OpenStreetMap building outlines + heights, via the Overpass API
+ *   - imagery:    Esri World Imagery satellite tiles, draped over the terrain
+ * Everything is optional: if a download fails the map still loads with whatever did arrive (flat
+ * ground if there is no elevation, no buildings if Overpass is down, plain colour if no imagery).
+ * The geometry maths below has no browser dependencies, so it can be unit-tested in Node. */
+const REAL = {
+  AREA_M: 800,            // side of the square area around the chosen point (m)
+  GRID: 160,              // terrain cells per side (5 m cells at 800 m)
+  FLATTEN_R0: 12,         // fully flat clearing around the spawn pad (m)
+  FLATTEN_R1: 30,         // blends back to real terrain by here (m)
+  SPAWN_CLEAR: 16,        // no buildings within this distance of the spawn pad (m)
+  TERRAIN_ZOOM: 14,
+  IMAGERY_ZOOM: 17,
+  MAX_TILES: 36,
+  MAX_BUILDINGS: 3000,
+  OVERPASS_TIMEOUT_MS: 20000,   // per server; two servers are tried
+  OVERPASS: ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'],
+  terrainUrl: (z, x, y) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`,
+  imageryUrl: (z, x, y) => `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`
+};
+
+/* Local metres around (lat0, lon0). +x is east, -z is north (so heading 0 = north = -Z, as in the HUD). */
+function makeProjector(lat0, lon0) {
+  const p = lat0 * Math.PI / 180;
+  const mLat = 111132.92 - 559.82 * Math.cos(2 * p) + 1.175 * Math.cos(4 * p);
+  const mLon = 111412.84 * Math.cos(p) - 93.5 * Math.cos(3 * p);
+  return {
+    lat0, lon0,
+    toLocal: (lat, lon) => ({ x: (lon - lon0) * mLon, z: -(lat - lat0) * mLat }),
+    toLatLon: (x, z) => ({ lat: lat0 - z / mLat, lon: lon0 + x / mLon })
+  };
+}
+
+/* Web-Mercator "slippy map" tile coordinates (fractional) for a lon/lat at zoom z. */
+function lonLatToTileF(lon, lat, z) {
+  const n = 2 ** z, r = lat * Math.PI / 180;
+  return { x: (lon + 180) / 360 * n, y: (1 - Math.asinh(Math.tan(r)) / Math.PI) / 2 * n };
+}
+function tileRangeFor(proj, half, z, margin = 20) {
+  const nw = proj.toLatLon(-half - margin, -half - margin), se = proj.toLatLon(half + margin, half + margin);
+  const a = lonLatToTileF(nw.lon, nw.lat, z), b = lonLatToTileF(se.lon, se.lat, z);
+  const tx0 = Math.floor(a.x), tx1 = Math.floor(b.x), ty0 = Math.floor(a.y), ty1 = Math.floor(b.y);
+  return { z, tx0, ty0, nx: tx1 - tx0 + 1, ny: ty1 - ty0 + 1 };
+}
+
+const decodeTerrarium = (r, g, b) => (r * 256 + g + b / 256) - 32768;   // metres
+
+/* el = { z, tx0, ty0, W, H, data: Float32Array(W*H) } -> (lat, lon) => metres, bilinear. */
+function makeElevationSampler(el) {
+  return (lat, lon) => {
+    const t = lonLatToTileF(lon, lat, el.z);
+    const px = Math.min(el.W - 1.001, Math.max(0, (t.x - el.tx0) * 256 - 0.5));
+    const py = Math.min(el.H - 1.001, Math.max(0, (t.y - el.ty0) * 256 - 0.5));
+    const x0 = Math.floor(px), y0 = Math.floor(py), fx = px - x0, fy = py - y0, d = el.data, W = el.W;
+    const a = d[y0 * W + x0], b = d[y0 * W + x0 + 1], c = d[(y0 + 1) * W + x0], e = d[(y0 + 1) * W + x0 + 1];
+    return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + e * fx) * fy;
+  };
+}
+
+/* Regular terrain grid over [-half, half]^2. Heights are relative to the centre point and blended to
+ * flat near it, so the spawn pad sits level at y = 0. sampleLL may be null (flat ground). */
+function buildTerrainGrid(sampleLL, proj, half, N, r0, r1) {
+  const step = (2 * half) / N, V = N + 1;
+  const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+  const h0 = sampleLL ? sampleLL(proj.lat0, proj.lon0) : 0;
+  const heights = new Float32Array(V * V), positions = new Float32Array(V * V * 3);
+  let minH = Infinity, maxH = -Infinity;
+  for (let j = 0; j < V; j++) for (let i = 0; i < V; i++) {
+    const x = -half + i * step, z = -half + j * step;
+    let h = 0;
+    if (sampleLL) { const ll = proj.toLatLon(x, z); h = (sampleLL(ll.lat, ll.lon) - h0) * smooth(r0, r1, Math.hypot(x, z)); }
+    if (!Number.isFinite(h)) h = 0;
+    const k = j * V + i;
+    heights[k] = h; positions[k * 3] = x; positions[k * 3 + 1] = h; positions[k * 3 + 2] = z;
+    if (h < minH) minH = h; if (h > maxH) maxH = h;
+  }
+  const indices = new Uint32Array(N * N * 6);
+  let q = 0;
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const a = j * V + i, b = a + 1, c = a + V, d = c + 1;
+    indices[q++] = a; indices[q++] = c; indices[q++] = b;      // upward-facing triangles
+    indices[q++] = b; indices[q++] = c; indices[q++] = d;
+  }
+  const heightAt = (x, z) => {
+    const gx = Math.min(N - 1e-6, Math.max(0, (x + half) / step)), gz = Math.min(N - 1e-6, Math.max(0, (z + half) / step));
+    const i = Math.floor(gx), j = Math.floor(gz), fx = gx - i, fz = gz - j, k = j * V + i;
+    return (heights[k] * (1 - fx) + heights[k + 1] * fx) * (1 - fz) + (heights[k + V] * (1 - fx) + heights[k + V + 1] * fx) * fz;
+  };
+  return { positions, indices, heights, heightAt, minH, maxH, V, step };
+}
+
+/* UVs that drape the stitched satellite image (im = { z, tx0, ty0, W, H }) over the terrain. */
+function buildTerrainUVs(positions, proj, im) {
+  const n = positions.length / 3, uv = new Float32Array(n * 2);
+  for (let i = 0; i < n; i++) {
+    const ll = proj.toLatLon(positions[i * 3], positions[i * 3 + 2]), t = lonLatToTileF(ll.lon, ll.lat, im.z);
+    uv[i * 2] = ((t.x - im.tx0) * 256) / im.W;
+    uv[i * 2 + 1] = 1 - ((t.y - im.ty0) * 256) / im.H;
+  }
+  return uv;
+}
+
+/* Ear-clipping triangulation of a simple polygon given as [[x, z], ...] (no repeated closing point).
+ * Handles concave outlines and either winding. Returns index triples. Bounded: if the outline is
+ * degenerate or self-intersecting it falls back to a fan instead of looping forever. */
+function triangulatePolygon(pts) {
+  const n = pts.length;
+  if (n < 3) return [];
+  let area = 0;
+  for (let i = 0; i < n; i++) { const j = (i + 1) % n; area += pts[i][0] * pts[j][1] - pts[j][0] * pts[i][1]; }
+  const idx = pts.map((_, i) => i);
+  if (area < 0) idx.reverse();
+  const cross = (a, b, c) => (pts[b][0] - pts[a][0]) * (pts[c][1] - pts[a][1]) - (pts[b][1] - pts[a][1]) * (pts[c][0] - pts[a][0]);
+  const inTri = (p, a, b, c) => cross(a, b, p) >= 0 && cross(b, c, p) >= 0 && cross(c, a, p) >= 0;
+  const tris = [];
+  let guard = n * n + 10;
+  while (idx.length > 3 && guard-- > 0) {
+    let clipped = false;
+    for (let i = 0; i < idx.length; i++) {
+      const a = idx[(i + idx.length - 1) % idx.length], b = idx[i], c = idx[(i + 1) % idx.length];
+      if (cross(a, b, c) <= 1e-9) continue;                       // reflex or degenerate corner
+      let ear = true;
+      for (const p of idx) { if (p !== a && p !== b && p !== c && inTri(p, a, b, c)) { ear = false; break; } }
+      if (!ear) continue;
+      tris.push([a, b, c]); idx.splice(i, 1); clipped = true; break;
+    }
+    if (!clipped) { for (let k = 1; k < idx.length - 1; k++) tris.push([idx[0], idx[k], idx[k + 1]]); return tris; }
+  }
+  if (idx.length === 3) tris.push([idx[0], idx[1], idx[2]]);
+  return tris;
+}
+
+function buildingHeight(tags, id) {
+  const t = tags || {};
+  const h = parseFloat(String(t.height || '').replace(',', '.'));
+  if (Number.isFinite(h) && h > 0) return Math.min(h, 400);
+  const lv = parseFloat(t['building:levels']);
+  if (Number.isFinite(lv) && lv > 0) return Math.min(lv * 3.2 + 1, 400);
+  return 6 + ((Math.abs(id) || 0) % 5) * 1.5;        // untagged: 6 to 12 m, deterministic
+}
+
+/* Overpass JSON -> [{ pts, h, tone, d }] in local metres, nearest the spawn first. */
+function parseBuildingWays(json, proj, half, spawnClear, maxCount) {
+  const out = [];
+  for (const el of (json && json.elements) || []) {
+    if (el.type !== 'way' || !Array.isArray(el.geometry) || el.geometry.length < 4) continue;
+    let pts = el.geometry.map(g => { const p = proj.toLocal(g.lat, g.lon); return [p.x, p.z]; });
+    const f = pts[0], l = pts[pts.length - 1];
+    if (Math.abs(f[0] - l[0]) < 1e-6 && Math.abs(f[1] - l[1]) < 1e-6) pts.pop();
+    if (pts.length < 3 || pts.some(p => !Number.isFinite(p[0]) || !Number.isFinite(p[1]))) continue;
+    let cx = 0, cz = 0;
+    for (const p of pts) { cx += p[0]; cz += p[1]; }
+    cx /= pts.length; cz /= pts.length;
+    if (Math.abs(cx) > half || Math.abs(cz) > half) continue;
+    pts = pts.map(([x, z]) => [Math.max(-half, Math.min(half, x)), Math.max(-half, Math.min(half, z))]);
+    if (Math.hypot(cx, cz) < spawnClear || pts.some(p => Math.hypot(p[0], p[1]) < spawnClear)) continue;
+    out.push({ pts, h: buildingHeight(el.tags, el.id), tone: 0.62 + ((((el.id || 0) * 2654435761) >>> 0) % 1000) / 1000 * 0.25, d: Math.hypot(cx, cz) });
+  }
+  out.sort((a, b) => a.d - b.d);
+  return out.slice(0, maxCount);
+}
+
+/* Extrude footprints into ONE merged mesh (walls + flat roof). Each building stands on the terrain:
+ * its base goes 1 m below the lowest ground under it, its roof is level at the highest ground + height. */
+function buildBuildingsMesh(blds, heightAt) {
+  const pos = [], idx = [], col = [];
+  let vc = 0;
+  for (const b of blds) {
+    const pts = b.pts, n = pts.length;
+    let gMin = Infinity, gMax = -Infinity;
+    for (const [x, z] of pts) { const g = heightAt(x, z); if (g < gMin) gMin = g; if (g > gMax) gMax = g; }
+    const base = gMin - 1, roof = gMax + b.h, t = b.tone;
+    const wall = [t, t * 0.97, t * 0.93], top = [t * 0.8, t * 0.8, t * 0.82];
+    for (let i = 0; i < n; i++) {
+      const [x0, z0] = pts[i], [x1, z1] = pts[(i + 1) % n], v = vc;
+      pos.push(x0, base, z0, x1, base, z1, x1, roof, z1, x0, roof, z0);
+      for (let k = 0; k < 4; k++) col.push(wall[0], wall[1], wall[2]);
+      idx.push(v, v + 1, v + 2, v, v + 2, v + 3); vc += 4;
+    }
+    const v0 = vc;
+    for (const [x, z] of pts) { pos.push(x, roof, z); col.push(top[0], top[1], top[2]); }
+    vc += n;
+    for (const [a, c, d] of triangulatePolygon(pts)) idx.push(v0 + a, v0 + d, v0 + c);   // reversed: faces up
+  }
+  return { positions: new Float32Array(pos), colors: new Float32Array(col), indices: new Uint32Array(idx), count: blds.length };
+}
+
+/* ---- network (browser only; each piece fails safe on its own) ---- */
+function loadImageCors(url) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => res(img);
+    img.onerror = () => rej(new Error('image failed: ' + url));
+    img.src = url;
+  });
+}
+async function postOverpass(query, timeoutMs) {
+  let last = null;
+  for (const url of REAL.OVERPASS) {
+    try {
+      const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), timeoutMs);
+      try {
+        const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'data=' + encodeURIComponent(query), signal: ctl.signal });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return await r.json();
+      } finally { clearTimeout(timer); }     // always clear it, success or failure
+    } catch (e) { last = e; }
+  }
+  throw last || new Error('no Overpass server reachable');
+}
+async function fetchElevation(proj, half) {
+  const R = tileRangeFor(proj, half, REAL.TERRAIN_ZOOM);
+  if (R.nx * R.ny > 16) throw new Error('too many elevation tiles');
+  const W = R.nx * 256, H = R.ny * 256, cv = document.createElement('canvas');
+  cv.width = W; cv.height = H;
+  const ctx = cv.getContext('2d', { willReadFrequently: true });
+  const jobs = [];
+  for (let j = 0; j < R.ny; j++) for (let i = 0; i < R.nx; i++) {
+    jobs.push(loadImageCors(REAL.terrainUrl(R.z, R.tx0 + i, R.ty0 + j)).then(img => ctx.drawImage(img, i * 256, j * 256)));
+  }
+  await Promise.all(jobs);
+  const px = ctx.getImageData(0, 0, W, H).data, data = new Float32Array(W * H);   // throws if the canvas is tainted (no CORS)
+  for (let k = 0; k < W * H; k++) data[k] = decodeTerrarium(px[k * 4], px[k * 4 + 1], px[k * 4 + 2]);
+  return makeElevationSampler({ z: R.z, tx0: R.tx0, ty0: R.ty0, W, H, data });
+}
+async function fetchImagery(proj, half) {
+  let z = REAL.IMAGERY_ZOOM, R = tileRangeFor(proj, half, z);
+  while (R.nx * R.ny > REAL.MAX_TILES && z > 15) { z--; R = tileRangeFor(proj, half, z); }
+  if (R.nx * R.ny > REAL.MAX_TILES) throw new Error('too many imagery tiles');
+  const W = R.nx * 256, H = R.ny * 256, cv = document.createElement('canvas');
+  cv.width = W; cv.height = H;
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#56624a'; ctx.fillRect(0, 0, W, H);
+  const jobs = [];
+  for (let j = 0; j < R.ny; j++) for (let i = 0; i < R.nx; i++) {
+    jobs.push(loadImageCors(REAL.imageryUrl(R.z, R.tx0 + i, R.ty0 + j)).then(img => { ctx.drawImage(img, i * 256, j * 256); return 1; }, () => 0));
+  }
+  const ok = (await Promise.all(jobs)).reduce((a, b) => a + b, 0);
+  if (!ok) throw new Error('no imagery tiles loaded');
+  return { canvas: cv, z: R.z, tx0: R.tx0, ty0: R.ty0, W, H };
+}
+
+/* Orchestrates the downloads. Never throws: returns what it could get plus plain-language status. */
+async function buildRealWorld(opts, progress) {
+  const half = REAL.AREA_M / 2, proj = makeProjector(opts.lat, opts.lon);
+  const info = { terrain: 'flat (no elevation data)', imagery: 'none', buildings: 0, notes: [] };
+  // All three downloads start at once (so a slow server doesn't add to the others); each one that
+  // fails is reported and skipped on its own instead of failing the whole map.
+  progress(22, 'Downloading elevation, satellite imagery and buildings');
+  const nw = proj.toLatLon(-half, -half), se = proj.toLatLon(half, half);
+  const query = `[out:json][timeout:25];way["building"](${se.lat},${nw.lon},${nw.lat},${se.lon});out geom;`;
+  const pElev = fetchElevation(proj, half).catch(e => { info.notes.push('elevation unavailable'); console.warn('[drone-sim] elevation failed:', e); return null; });
+  const pImg = fetchImagery(proj, half).catch(e => { info.notes.push('imagery unavailable'); console.warn('[drone-sim] imagery failed:', e); return null; });
+  const pWays = postOverpass(query, REAL.OVERPASS_TIMEOUT_MS).catch(e => { info.notes.push('buildings unavailable'); console.warn('[drone-sim] buildings failed:', e); return null; });
+  const sampler = await pElev;
+  if (sampler) info.terrain = 'real elevation';
+  progress(40, 'Building terrain');
+  const grid = buildTerrainGrid(sampler, proj, half, REAL.GRID, REAL.FLATTEN_R0, REAL.FLATTEN_R1);
+  progress(50, 'Waiting for satellite imagery');
+  const imagery = await pImg;
+  if (imagery) info.imagery = 'satellite';
+  progress(60, 'Waiting for buildings');
+  const json = await pWays;
+  const ways = json ? parseBuildingWays(json, proj, half, REAL.SPAWN_CLEAR, REAL.MAX_BUILDINGS) : [];
+  progress(66, 'Extruding buildings');
+  const bmesh = buildBuildingsMesh(ways, grid.heightAt);
+  info.buildings = bmesh.count;
+  return { proj, grid, imagery, bmesh, info, half };
+}
+/* ===== REAL-WORLD MAP DATA (end) ===== */
+
 /* Loads (or procedurally builds) the sky and terrain, and scatters obstacles,
  * landing pads and nav gates over it. Returns everything main() needs to wire
  * up physics colliders and the flight HUD. Drives the loading-overlay progress
  * bar throughout, since terrain/collider generation is the slow part of startup. */
-async function loadEnvironment(scene, renderer, sun, mapId) {
+async function loadEnvironment(scene, renderer, sun, mapId, realOpts) {
   const isCity = mapId === 'city';
+  const isReal = mapId === 'real';
+  let realInfo = null, floorY;
   const overlay = document.getElementById('loadingOverlay');
   const fill = document.getElementById('loadingFill');
   const text = document.getElementById('loadingText');
@@ -365,6 +642,44 @@ async function loadEnvironment(scene, renderer, sun, mapId) {
     });
     scene.add(terrain);
     terrainHeight = () => SKID_DROP - 1;   // no analytic height for an arbitrary model; AGL falls back to the raycast sensor
+  } else if (isReal) {
+    // A real place: elevation + satellite imagery + OpenStreetMap buildings (see REAL-WORLD MAP DATA above).
+    const rw = await buildRealWorld(realOpts, setProgress);
+    realInfo = rw.info;
+    const g = rw.grid;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(g.positions, 3));
+    geo.setIndex(new THREE.BufferAttribute(g.indices, 1));
+    let terrainMat;
+    if (rw.imagery) {
+      geo.setAttribute('uv', new THREE.BufferAttribute(buildTerrainUVs(g.positions, rw.proj, rw.imagery), 2));
+      const tex = new THREE.CanvasTexture(rw.imagery.canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+      terrainMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 1, metalness: 0 });
+    } else {
+      terrainMat = new THREE.MeshStandardMaterial({ color: 0x56624a, roughness: 1, metalness: 0 });
+    }
+    geo.computeVertexNormals();
+    terrain = new THREE.Mesh(geo, terrainMat);
+    terrain.receiveShadow = true;
+    terrain.userData.heat = 0.08;            // cold ambient ground under FLIR
+    scene.add(terrain);
+    terrainHeight = g.heightAt;
+    gltfColliderMeshes = [terrain];          // terrain collides as a trimesh built from the very same vertices
+    if (rw.bmesh.count > 0) {
+      const bgeo = new THREE.BufferGeometry();
+      bgeo.setAttribute('position', new THREE.BufferAttribute(rw.bmesh.positions, 3));
+      bgeo.setAttribute('color', new THREE.BufferAttribute(rw.bmesh.colors, 3));
+      bgeo.setIndex(new THREE.BufferAttribute(rw.bmesh.indices, 1));
+      bgeo.computeVertexNormals();
+      const bm = new THREE.Mesh(bgeo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, metalness: 0.05, side: THREE.DoubleSide }));
+      bm.castShadow = bm.receiveShadow = true;
+      bm.userData.heat = 0.16;               // cold structural surface under FLIR
+      buildings.add(bm);
+      gltfColliderMeshes.push(bm);           // every building collides, walls and roofs
+    }
+    floorY = g.minH - 20;                    // safety floor below the lowest ground, not at a fixed y
   } else {
     const half = MAP_SIZE / 2;
     const cityPadRadius = 16;
@@ -429,7 +744,7 @@ async function loadEnvironment(scene, renderer, sun, mapId) {
     buildings.add(b);
     buildingBoxes.push({ x, y: gy + h / 2, z, hx: w / 2, hy: h / 2, hz: d / 2, ry });
   }
-  const BUILDING_SPOTS = isCity ? [
+  const BUILDING_SPOTS = isReal ? [] : isCity ? [
     [55, -45, 14, 22, 14, 0.3],  [-70, -35, 12, 15, 18, -0.4], [85, 40, 16, 32, 16, 0.1],
     [-80, 50, 13, 48, 13, 0.6],  [0, -90, 20, 18, 14, 0],      [-45, 90, 11, 26, 11, 0.2],
     [120, -10, 15, 38, 15, -0.2],[-120, -70, 10, 20, 10, 0.5], [40, 110, 13, 44, 13, 0.1],
@@ -466,6 +781,8 @@ async function loadEnvironment(scene, renderer, sun, mapId) {
     [byHeight[0], byHeight[Math.floor(byHeight.length / 2)], byHeight[byHeight.length - 1]].forEach((s, i) => {
       addPad(s[0], s[2], 'Rooftop pad ' + (i + 1), s[3]);
     });
+  } else if (isReal) {
+    addPad(0, 0, 'Home pad');   // the terrain is flattened to y = 0 around here, so the pad sits level
   } else {
     addPad(0, 0, 'Home pad');
     addPad(60, -10, 'Forward pad');
@@ -476,7 +793,7 @@ async function loadEnvironment(scene, renderer, sun, mapId) {
 
   /* ---- Illuminated ring gates: a loop for navigation practice ---- */
   const gates = new THREE.Group();
-  const GATE_SPOTS = isCity
+  const GATE_SPOTS = isReal ? [] : isCity
     ? [[30, -70, 8], [100, 10, 12], [60, 85, 10], [-50, 100, 9], [-100, -5, 11], [-15, -100, 7]]
     : [[20, -20, 3], [45, 5, 4.5], [20, 35, 3.5], [-20, 25, 4], [-35, -15, 3]];
   GATE_SPOTS.forEach(([x, z, y], i) => {
@@ -500,7 +817,7 @@ async function loadEnvironment(scene, renderer, sun, mapId) {
   await tick();
   overlay.classList.add('hidden');
 
-  return { terrainHeight, terrain, buildings, buildingBoxes, landingPads, gates, sky, heightData, gltfColliderMeshes };
+  return { terrainHeight, terrain, buildings, buildingBoxes, landingPads, gates, sky, heightData, gltfColliderMeshes, isReal, floorY, realInfo, realHalf: REAL.AREA_M / 2 };
 }
 
 /* All setup runs after the WASM physics module has been initialised. */
@@ -511,6 +828,11 @@ async function main() {
   const launchParams = new URLSearchParams(window.location.search);
   const pilotName = (launchParams.get('pilot') || '').trim().slice(0, 16);
   const requestedMap = (launchParams.get('map') || 'hills').trim().toLowerCase();
+  // Real-world map: ?map=real&lat=..&lon=..  (&place=name is only a label)
+  const realLat = parseFloat(launchParams.get('lat')), realLon = parseFloat(launchParams.get('lon'));
+  const realOk = Number.isFinite(realLat) && Number.isFinite(realLon) && Math.abs(realLat) <= 80 && Math.abs(realLon) <= 180;
+  const realPlace = (launchParams.get('place') || '').trim().slice(0, 60);
+  const effectiveMap = requestedMap === 'real' && !realOk ? 'hills' : requestedMap;
   const requestedProps = parseInt(launchParams.get('props'), 10);
   const padMapParam = (launchParams.get('padmap') || '').split(',').map(n => parseInt(n, 10));
   const padMapOverride = padMapParam.length === 4 && padMapParam.every(n => Number.isInteger(n) && n >= 0) ? padMapParam : null;   // 7-20, matches FRAMES' sizeIn
@@ -519,11 +841,12 @@ async function main() {
 
   // "hills" and "city" are real, built environments. Range/kamikaze from the portal aren't
   // wired up yet, so say so rather than silently ignoring the choice.
-  const BUILT_MAPS = ['hills', 'city'];
+  const BUILT_MAPS = ['hills', 'city', 'real'];
   const pilotTag = document.getElementById('pilotTag');
   const tagLines = [];
   if (pilotName) tagLines.push('PILOT: ' + pilotName.toUpperCase());
-  if (requestedMap && !BUILT_MAPS.includes(requestedMap)) tagLines.push(`map "${requestedMap}" not built yet \u2192 flying Highland Hills`);
+  if (requestedMap === 'real' && !realOk) tagLines.push('real map needs valid lat & lon \u2192 flying Highland Hills');
+  else if (requestedMap && !BUILT_MAPS.includes(requestedMap)) tagLines.push(`map "${requestedMap}" not built yet \u2192 flying Highland Hills`);
   if (tagLines.length) { pilotTag.textContent = tagLines.join(' \u00b7 '); pilotTag.style.display = 'block'; }
 
   await RAPIER.init();
@@ -571,8 +894,20 @@ async function main() {
    * landing pads and nav gates. Falls back to fully procedural content
    * when CONFIG.hdriUrl / CONFIG.mapModelUrl are left blank (the default).
    * ===================================================================== */
-  const env = await loadEnvironment(scene, renderer, sun, requestedMap);
+  const env = await loadEnvironment(scene, renderer, sun, effectiveMap, { lat: realLat, lon: realLon });
   const { terrainHeight, terrain, buildings, landingPads, gates, sky } = env;
+  if (env.isReal) {
+    scene.fog.near = 350; scene.fog.far = 1600;     // a real place needs a much longer view distance
+    const ri = env.realInfo;
+    const where = realPlace || `${realLat.toFixed(4)}, ${realLon.toFixed(4)}`;
+    const status = `REAL WORLD: ${where} \u00b7 terrain: ${ri.terrain} \u00b7 imagery: ${ri.imagery} \u00b7 buildings: ${ri.buildings}` + (ri.notes.length ? ` (${ri.notes.join(', ')})` : '');
+    pilotTag.textContent = (pilotTag.textContent ? pilotTag.textContent + ' \u00b7 ' : '') + status;
+    pilotTag.style.display = 'block';
+    const attrib = document.createElement('div');
+    attrib.textContent = '\u00a9 OpenStreetMap contributors \u00b7 Imagery \u00a9 Esri, Maxar, Earthstar Geographics \u00b7 Terrain: AWS Terrain Tiles';
+    attrib.style.cssText = 'position:fixed;right:8px;bottom:6px;font:10.5px monospace;color:#c9d3e0;background:rgba(10,13,18,.55);padding:3px 7px;border-radius:5px;z-index:4;pointer-events:none;';
+    document.body.appendChild(attrib);
+  }
 
   /* =====================================================================
    * Procedural quadcopter (same visuals as Phase 1)
@@ -653,7 +988,8 @@ async function main() {
   // A generous flat cuboid well below the lowest possible terrain point: a safety net so the
   // drone can never fall through the world even if a terrain/collider edge case is missed.
   world.createCollider(
-    RAPIER.ColliderDesc.cuboid(400, 0.5, 400).setTranslation(0, -5, 0).setFriction(0.9).setRestitution(0.1)
+    RAPIER.ColliderDesc.cuboid(env.isReal ? 1200 : 400, 0.5, env.isReal ? 1200 : 400)
+      .setTranslation(0, env.isReal ? env.floorY : -5, 0).setFriction(0.9).setRestitution(0.1)
   );
 
   if (env.heightData) {
@@ -686,6 +1022,13 @@ async function main() {
     }
   }
 
+  if (env.isReal) {
+    // Real area: four tall invisible walls at the edge of the downloaded square, so the drone can't leave the loaded data.
+    const hw = env.realHalf;
+    for (const [x, z, hx, hz] of [[0, -hw, hw, 0.5], [0, hw, hw, 0.5], [-hw, 0, 0.5, hw], [hw, 0, 0.5, hw]]) {
+      world.createCollider(RAPIER.ColliderDesc.cuboid(hx, 300, hz).setTranslation(x, 0, z).setFriction(0.3).setRestitution(0.1));
+    }
+  } else {
   // Boundary wall: a ring of static box colliders around the play area, so pilots can't fly off the map
   const WALL_SEGS = 24;
   for (let i = 0; i < WALL_SEGS; i++) {
@@ -703,6 +1046,7 @@ async function main() {
     wall.position.y = WALL_HEIGHT / 2;
     scene.add(wall);
   }
+  }   // end: built-in maps' boundary ring
 
   // Building colliders: static boxes matching the visual boxes from loadEnvironment, so the
   // drone collides realistically with roofs and walls instead of clipping through them.
@@ -736,6 +1080,7 @@ async function main() {
   const spawnY = (homePad ? homePad.position.y + 0.15 : 0) + SKID_DROP + 0.02;
   const body = world.createRigidBody(
     RAPIER.RigidBodyDesc.dynamic()
+      .setCcdEnabled(!!env.isReal)   // thin trimesh walls/roofs: stop a fast drone tunnelling through them
       .setTranslation(0, spawnY, 0)
       .setLinearDamping(ARMED_LINEAR_DAMPING)   // air drag: keeps translation from running away
       .setAngularDamping(2.5)  // keeps the airframe from spinning/wobbling
@@ -933,6 +1278,7 @@ async function main() {
   /* ---- Ground surveillance targets; userData.heat drives the thermal shader ---- */
   const targets = new THREE.Group();
   scene.add(targets);
+  if (env.isReal) targets.visible = false;   // they patrol at y = 0, which is not the ground on a real map
   function addPart(parent, geo, color, heat, x, y, z) {
     const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color, roughness: 0.7 }));
     m.position.set(x, y, z);
@@ -1087,7 +1433,7 @@ async function main() {
    * this raycast (once per rendered frame) is what actually hits building roofs too, and is what
    * the HUD's AGL figure and the on-screen beam are drawn from. ---- */
   const downRay = new THREE.Raycaster();
-  const sensorTargets = [terrain, buildings, landingPads].filter(Boolean);
+  const sensorTargets = (env.isReal ? [landingPads] : [terrain, buildings, landingPads]).filter(Boolean);   // real mode: terrain height is analytic (the mesh has ~50k triangles)
   const beamGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
   const beam = new THREE.Line(beamGeo, new THREE.LineBasicMaterial({ color: 0x7fe8ff, transparent: true, opacity: 0.55 }));
   beam.frustumCulled = false;
