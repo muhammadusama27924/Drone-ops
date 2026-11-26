@@ -562,6 +562,136 @@ async function buildRealWorld(opts, progress) {
 }
 /* ===== REAL-WORLD MAP DATA (end) ===== */
 
+/* ===== FACTORY + EARTHWORKS TRAINING MAP (begin) =====
+ * A FICTIONAL site, 400 x 350 m, metres. Origin (0,0) = home pad on the open flight field; -Z is north.
+ * Everything below is data-driven from FACTORY and has no browser dependencies (testable in Node).
+ *   open flight field: around the origin (flat)        earthworks + trenches: x 80..200, z -90..10
+ *   factory hall: x -170..-50, z -135..-55             recovery / emergency area: x 80..200, z 20..100
+ * Terrain collision = a static trimesh built from the exact vertices that are drawn (same safe path as the real-world map). */
+const FACTORY = {
+  HALF_X: 200, HALF_Z: 175, CELL: 2.5,
+  trenches: [   // w = floor width, slope = horizontal run of each wall, pts = [x, z, depth]; depth 0 at an end = shallow entry/exit ramp
+    { id: 'A-zigzag', w: 5, slope: 5, pts: [[86, -8, 0], [106, -8, 3], [108, -30, 4], [132, -30, 4.5], [132, -52, 4], [156, -52, 3.5], [156, -74, 3], [174, -74, 0]] },
+    { id: 'B-curve', w: 5, slope: 5, pts: [[132, -30, 4.5], [142, -22, 3.8], [152, -17, 3.5], [162, -18, 3.5], [170, -25, 3.5], [173, -35, 3.5], [170, -44, 0]] },
+    { id: 'C-bay', w: 14, slope: 5, pts: [[104, -62, 2.5], [122, -62, 3]] },
+    { id: 'D-link', w: 5, slope: 5, pts: [[132, -52, 4], [122, -62, 3]] }
+  ],
+  hall: { x: -110, z: -95, w: 120, d: 80, h: 18, t: 0.5, doors: { S: { c: -110, w: 14, h: 9 }, E: { c: -95, w: 10, h: 8 } },
+    interior: [[-140, 0.8, -95, 2, 1.6, 36], [-80, 0.8, -95, 2, 1.6, 36], [-160, 1.2, -125, 3, 2.4, 1.2], [-60, 1.2, -125, 3, 2.4, 1.2], [-155, 2, -65, 1.2, 4, 10], [-65, 2, -65, 1.2, 4, 10]] },
+  blocks: [
+    { id: 'warehouse', x: -120, z: 50, w: 70, d: 45, h: 14, mat: 'wall' },
+    { id: 'workshop', x: -40, z: 110, w: 45, d: 30, h: 8, mat: 'wall' },
+    { id: 'admin', x: -30, z: -111, w: 30, d: 18, h: 8, mat: 'office' },
+    { id: 'guardhouse', x: 20, z: 150, w: 6, d: 5, h: 3.2, mat: 'office' },
+    { id: 'roof-access', x: -160, z: -125, w: 8, d: 8, h: 4, y: 18.6, mat: 'wall' }
+  ],
+  pads: [[0, 0, 'Home pad'], [110, 52, 'Emergency landing'], [88, -80, 'Earthworks pad'], [-75, -110, 'Hall roof pad', 18.6]],
+  gates: [   // [x, z, height above local ground], in flying order: open field -> hall (south door, aisle, east door) -> trench
+    [40, -40, 4], [60, 10, 4], [20, 45, 4], [-40, 30, 4],
+    [-110, -55, 5], [-110, -95, 5], [-50, -95, 4.5],
+    [108, -20, 3.2], [132, -41, 3.3], [156, -63, 3],
+    [-45, -45, 8], [-178, -50, 8], [-178, -140, 8], [-40, -142, 8],   // 10-13: circuit around the outside of the hall
+    [-75, -110, 22]                                                     // 14: approach gate above the roof pad
+  ],
+  // gates = indices into FACTORY.gates, flown IN ORDER; then land on pads[finishPad]. par = target seconds (time over par costs score).
+  missions: {
+    beginner: { label: 'BEGINNER \u00b7 open-field circuit, land on the home pad', gates: [0, 1, 2, 3], finishPad: 0, par: 150 },
+    intermediate: { label: 'INTERMEDIATE \u00b7 hall perimeter, trench run, roof landing', gates: [10, 11, 12, 13, 7, 8, 9, 14], finishPad: 3, par: 420 },
+    advanced: { label: 'ADVANCED \u00b7 through the hall, trench, roof, then the emergency pad', gates: [4, 5, 6, 7, 8, 9, 14], finishPad: 1, par: 480 }
+  }
+};
+
+function factoryHeightFn() {
+  const hx = FACTORY.HALF_X, hz = FACTORY.HALF_Z;
+  const sm = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+  const nearest = (p, x, z) => {   // distance to a polyline, and the depth interpolated along it
+    let best = Infinity, dep = 0;
+    for (let i = 0; i < p.length - 1; i++) {
+      const [ax, az, ad] = p[i], [bx, bz, bd] = p[i + 1], dx = bx - ax, dz = bz - az, L = dx * dx + dz * dz;
+      const t = L ? Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / L)) : 0;
+      const d = Math.hypot(ax + t * dx - x, az + t * dz - z);
+      if (d < best) { best = d; dep = ad + (bd - ad) * t; }
+    }
+    return { d: best, dep };
+  };
+  return (x, z) => {
+    const edge = Math.min(hx - Math.abs(x), hz - Math.abs(z));
+    let h = fbm2(x, z) * 12 * (1 - sm(6, 26, edge));          // rugged hills only in the outer band; the inside is flat
+    let carve = 0, berm = 0;
+    for (const t of FACTORY.trenches) {
+      const n = nearest(t.pts, x, z), half = t.w / 2;
+      carve = Math.max(carve, n.dep * (1 - sm(half, half + t.slope, n.d)));
+      berm = Math.max(berm, 0.8 * Math.exp(-(((n.d - (half + t.slope + 1.2)) / 1.4) ** 2)) * Math.min(1, n.dep / 1.5));
+    }
+    return h - carve + berm * Math.max(0, 1 - carve / 0.5);   // no soil berm on top of a carved channel (junctions stay clear)
+  };
+}
+
+function buildFactoryTerrain(heightFn) {
+  const { HALF_X: hx, HALF_Z: hz, CELL: c } = FACTORY, nx = Math.round(2 * hx / c), nz = Math.round(2 * hz / c), V = nx + 1;
+  const heights = new Float32Array(V * (nz + 1)), positions = new Float32Array(heights.length * 3);
+  let minH = Infinity;
+  for (let j = 0; j <= nz; j++) for (let i = 0; i <= nx; i++) {
+    const x = -hx + i * c, z = -hz + j * c, k = j * V + i;
+    let h = heightFn(x, z); if (!Number.isFinite(h)) h = 0;
+    heights[k] = h; positions[k * 3] = x; positions[k * 3 + 1] = h; positions[k * 3 + 2] = z;
+    if (h < minH) minH = h;
+  }
+  const indices = new Uint32Array(nx * nz * 6); let q = 0;
+  for (let j = 0; j < nz; j++) for (let i = 0; i < nx; i++) {
+    const a = j * V + i, b = a + 1, cc = a + V, d = cc + 1;
+    indices[q++] = a; indices[q++] = cc; indices[q++] = b; indices[q++] = b; indices[q++] = cc; indices[q++] = d;   // upward-facing
+  }
+  // Height of the DRAWN triangles (same b-c diagonal as the index buffer), so what you see is what you hit.
+  const heightAt = (x, z) => {
+    const gx = Math.min(nx - 1e-6, Math.max(0, (x + hx) / c)), gz = Math.min(nz - 1e-6, Math.max(0, (z + hz) / c));
+    const i = Math.floor(gx), j = Math.floor(gz), fx = gx - i, fz = gz - j, k = j * V + i;
+    const ha = heights[k], hb = heights[k + 1], hc = heights[k + V], hd = heights[k + V + 1];
+    return fx + fz <= 1 ? ha + (hb - ha) * fx + (hc - ha) * fz : hd + (hc - hd) * (1 - fx) + (hb - hd) * (1 - fz);
+  };
+  return { positions, indices, heights, heightAt, minH, V, nx, nz };
+}
+
+function factoryColors(g) {   // dirt walls, gravel floors, soil berms, dry ground, rugged rim
+  const n = g.positions.length / 3, col = new Float32Array(n * 3), V = g.V;
+  const put = (k, r, gr, b) => { col[k * 3] = r; col[k * 3 + 1] = gr; col[k * 3 + 2] = b; };
+  for (let k = 0; k < n; k++) {
+    const i = k % V, j = (k / V) | 0, h = g.heights[k];
+    const hr = g.heights[k + (i < g.nx ? 1 : -1)], hd = g.heights[k + (j < g.nz ? V : -V)];
+    const slope = Math.max(Math.abs(hr - h), Math.abs(hd - h)) / FACTORY.CELL, v = 0.9 + 0.2 * hash2(i, j);
+    if (h < -0.4 && slope > 0.3) put(k, 0.43 * v, 0.31 * v, 0.20 * v);
+    else if (h < -0.4) put(k, 0.52 * v, 0.51 * v, 0.48 * v);
+    else if (h > 3) put(k, 0.40 * v, 0.38 * v, 0.30 * v);
+    else if (h > 0.25) put(k, 0.50 * v, 0.38 * v, 0.26 * v);
+    else put(k, 0.46 * v, 0.43 * v, 0.34 * v);
+  }
+  return col;
+}
+
+/* Solid boxes [cx, cy, cz, sx, sy, sz, material] for the hall shell (door openings are real gaps), its columns and
+ * machinery, and the other buildings. Each one is both drawn and used as a physics collider. */
+function factoryBlocks(groundAt) {
+  const H = FACTORY.hall, out = [], x0 = H.x - H.w / 2, x1 = H.x + H.w / 2, z0 = H.z - H.d / 2, z1 = H.z + H.d / 2, t = H.t;
+  const wall = (axis, fixed, a0, a1, door) => {
+    const put = (u0, u1, y0, y1) => {
+      if (u1 - u0 < 0.01 || y1 - y0 < 0.01) return;
+      const u = (u0 + u1) / 2, y = (y0 + y1) / 2;
+      out.push(axis === 'x' ? [u, y, fixed, u1 - u0, y1 - y0, t, 'wall'] : [fixed, y, u, t, y1 - y0, u1 - u0, 'wall']);
+    };
+    if (!door) return put(a0, a1, 0, H.h);
+    const d0 = door.c - door.w / 2, d1 = door.c + door.w / 2;
+    put(a0, d0, 0, H.h); put(d1, a1, 0, H.h); put(d0, d1, door.h, H.h);   // left part, right part, header over the opening
+  };
+  wall('x', z0, x0, x1, null); wall('x', z1, x0, x1, H.doors.S); wall('z', x0, z0, z1, null); wall('z', x1, z0, z1, H.doors.E);
+  out.push([H.x, H.h + 0.3, H.z, H.w + 1, 0.6, H.d + 1, 'roof']);
+  for (const [cx, cy, cz, sx, sy, sz] of H.interior) out.push([cx, cy, cz, sx, sy, sz, 'machine']);
+  for (const x of [-150, -130, -90, -70]) for (const z of [-115, -75]) out.push([x, H.h / 2, z, 1.2, H.h, 1.2, 'steel']);
+  for (const b of FACTORY.blocks) out.push([b.x, groundAt(b.x, b.z) + (b.y || 0) + b.h / 2, b.z, b.w, b.h, b.d, b.mat]);
+  return out;
+}
+/* ===== FACTORY + EARTHWORKS TRAINING MAP (end) ===== */
+
+
 /* Loads (or procedurally builds) the sky and terrain, and scatters obstacles,
  * landing pads and nav gates over it. Returns everything main() needs to wire
  * up physics colliders and the flight HUD. Drives the loading-overlay progress
@@ -569,6 +699,7 @@ async function buildRealWorld(opts, progress) {
 async function loadEnvironment(scene, renderer, sun, mapId, realOpts) {
   const isCity = mapId === 'city';
   const isReal = mapId === 'real';
+  const isFactory = mapId === 'factory';
   let realInfo = null, floorY;
   const overlay = document.getElementById('loadingOverlay');
   const fill = document.getElementById('loadingFill');
@@ -680,6 +811,21 @@ async function loadEnvironment(scene, renderer, sun, mapId, realOpts) {
       gltfColliderMeshes.push(bm);           // every building collides, walls and roofs
     }
     floorY = g.minH - 20;                    // safety floor below the lowest ground, not at a fixed y
+  } else if (isFactory) {
+    // Fictional factory + earthworks site: real 3D trench terrain, collision = trimesh of the drawn vertices (see FACTORY).
+    const g = buildFactoryTerrain(factoryHeightFn());
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(g.positions, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(factoryColors(g), 3));
+    geo.setIndex(new THREE.BufferAttribute(g.indices, 1));
+    geo.computeVertexNormals();
+    terrain = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.97, metalness: 0 }));
+    terrain.receiveShadow = true;
+    terrain.userData.heat = 0.08;
+    scene.add(terrain);
+    terrainHeight = g.heightAt;
+    gltfColliderMeshes = [terrain];
+    floorY = g.minH - 20;                    // safety floor well below the deepest trench
   } else {
     const half = MAP_SIZE / 2;
     const cityPadRadius = 16;
@@ -744,7 +890,7 @@ async function loadEnvironment(scene, renderer, sun, mapId, realOpts) {
     buildings.add(b);
     buildingBoxes.push({ x, y: gy + h / 2, z, hx: w / 2, hy: h / 2, hz: d / 2, ry });
   }
-  const BUILDING_SPOTS = isReal ? [] : isCity ? [
+  const BUILDING_SPOTS = (isReal || isFactory) ? [] : isCity ? [
     [55, -45, 14, 22, 14, 0.3],  [-70, -35, 12, 15, 18, -0.4], [85, 40, 16, 32, 16, 0.1],
     [-80, 50, 13, 48, 13, 0.6],  [0, -90, 20, 18, 14, 0],      [-45, 90, 11, 26, 11, 0.2],
     [120, -10, 15, 38, 15, -0.2],[-120, -70, 10, 20, 10, 0.5], [40, 110, 13, 44, 13, 0.1],
@@ -781,6 +927,29 @@ async function loadEnvironment(scene, renderer, sun, mapId, realOpts) {
     [byHeight[0], byHeight[Math.floor(byHeight.length / 2)], byHeight[byHeight.length - 1]].forEach((s, i) => {
       addPad(s[0], s[2], 'Rooftop pad ' + (i + 1), s[3]);
     });
+  } else if (isFactory) {
+    for (const [x, z, label, y] of FACTORY.pads) addPad(x, z, label, y);
+    const eb = FACTORY.pads[1];   // tall translucent beacon over the emergency landing pad, visible from anywhere on the site
+    const beacon = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, 70, 8, 1, true), new THREE.MeshBasicMaterial({ color: 0xff5a3c, transparent: true, opacity: 0.4, depthWrite: false }));
+    beacon.position.set(eb[0], 35, eb[1]); scene.add(beacon);
+    const M = {
+      wall: new THREE.MeshStandardMaterial({ color: 0x8e99a5, roughness: 0.65, metalness: 0.4 }),
+      roof: new THREE.MeshStandardMaterial({ color: 0x59636e, roughness: 0.6, metalness: 0.45 }),
+      steel: new THREE.MeshStandardMaterial({ color: 0x3f4a55, roughness: 0.5, metalness: 0.6 }),
+      machine: new THREE.MeshStandardMaterial({ color: 0xd98a2b, roughness: 0.55, metalness: 0.3 }),
+      office: new THREE.MeshStandardMaterial({ color: 0xb9b4aa, roughness: 0.8, metalness: 0.05 })
+    };
+    for (const [cx, cy, cz, sx, sy, sz, key] of factoryBlocks(terrainHeight)) {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), M[key] || M.wall);
+      m.position.set(cx, cy, cz); m.castShadow = m.receiveShadow = true; m.userData.heat = 0.16;
+      buildings.add(m);
+      buildingBoxes.push({ x: cx, y: cy, z: cz, hx: sx / 2, hy: sy / 2, hz: sz / 2, ry: 0 });
+    }
+    const H = FACTORY.hall;   // concrete floor: visual only (the ground under it is flat at y = 0, so landings and AGL keep working)
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(H.w, H.d), new THREE.MeshStandardMaterial({ color: 0x77777a, roughness: 0.9, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
+    floor.rotation.x = -Math.PI / 2; floor.position.set(H.x, 0.02, H.z); floor.receiveShadow = true; floor.userData.heat = 0.1;
+    scene.add(floor);
+    for (const [lx, lz] of [[-130, -95], [-90, -95]]) { const l = new THREE.PointLight(0xfff1d6, 350, 60, 2); l.position.set(lx, 15, lz); scene.add(l); }
   } else if (isReal) {
     addPad(0, 0, 'Home pad');   // the terrain is flattened to y = 0 around here, so the pad sits level
   } else {
@@ -793,7 +962,7 @@ async function loadEnvironment(scene, renderer, sun, mapId, realOpts) {
 
   /* ---- Illuminated ring gates: a loop for navigation practice ---- */
   const gates = new THREE.Group();
-  const GATE_SPOTS = isReal ? [] : isCity
+  const GATE_SPOTS = isReal ? [] : isFactory ? (FACTORY.missions[realOpts && realOpts.mode] || FACTORY.missions.beginner).gates.map(i => FACTORY.gates[i]) : isCity
     ? [[30, -70, 8], [100, 10, 12], [60, 85, 10], [-50, 100, 9], [-100, -5, 11], [-15, -100, 7]]
     : [[20, -20, 3], [45, 5, 4.5], [20, 35, 3.5], [-20, 25, 4], [-35, -15, 3]];
   GATE_SPOTS.forEach(([x, z, y], i) => {
@@ -817,7 +986,7 @@ async function loadEnvironment(scene, renderer, sun, mapId, realOpts) {
   await tick();
   overlay.classList.add('hidden');
 
-  return { terrainHeight, terrain, buildings, buildingBoxes, landingPads, gates, sky, heightData, gltfColliderMeshes, isReal, floorY, realInfo, realHalf: REAL.AREA_M / 2 };
+  return { terrainHeight, terrain, buildings, buildingBoxes, landingPads, gates, sky, heightData, gltfColliderMeshes, isReal, isFactory, floorY, realInfo, realHalf: REAL.AREA_M / 2, siteHalfX: isFactory ? FACTORY.HALF_X : REAL.AREA_M / 2, siteHalfZ: isFactory ? FACTORY.HALF_Z : REAL.AREA_M / 2 };
 }
 
 /* All setup runs after the WASM physics module has been initialised. */
@@ -841,7 +1010,7 @@ async function main() {
 
   // "hills" and "city" are real, built environments. Range/kamikaze from the portal aren't
   // wired up yet, so say so rather than silently ignoring the choice.
-  const BUILT_MAPS = ['hills', 'city', 'real'];
+  const BUILT_MAPS = ['hills', 'city', 'real', 'factory'];
   const pilotTag = document.getElementById('pilotTag');
   const tagLines = [];
   if (pilotName) tagLines.push('PILOT: ' + pilotName.toUpperCase());
@@ -894,8 +1063,14 @@ async function main() {
    * landing pads and nav gates. Falls back to fully procedural content
    * when CONFIG.hdriUrl / CONFIG.mapModelUrl are left blank (the default).
    * ===================================================================== */
-  const env = await loadEnvironment(scene, renderer, sun, effectiveMap, { lat: realLat, lon: realLon });
+  const launchMode = Object.keys(FACTORY.missions).includes((launchParams.get('mode') || '').toLowerCase()) ? launchParams.get('mode').toLowerCase() : 'beginner';
+  const env = await loadEnvironment(scene, renderer, sun, effectiveMap, { lat: realLat, lon: realLon, mode: launchMode });
   const { terrainHeight, terrain, buildings, landingPads, gates, sky } = env;
+  if (env.isFactory) {
+    scene.fog.near = 220; scene.fog.far = 900;
+    pilotTag.textContent = (pilotTag.textContent ? pilotTag.textContent + ' \u00b7 ' : '') + 'FACTORY + EARTHWORKS TRAINING SITE (fictional) \u00b7 400 x 350 m';
+    pilotTag.style.display = 'block';
+  }
   if (env.isReal) {
     scene.fog.near = 350; scene.fog.far = 1600;     // a real place needs a much longer view distance
     const ri = env.realInfo;
@@ -988,8 +1163,8 @@ async function main() {
   // A generous flat cuboid well below the lowest possible terrain point: a safety net so the
   // drone can never fall through the world even if a terrain/collider edge case is missed.
   world.createCollider(
-    RAPIER.ColliderDesc.cuboid(env.isReal ? 1200 : 400, 0.5, env.isReal ? 1200 : 400)
-      .setTranslation(0, env.isReal ? env.floorY : -5, 0).setFriction(0.9).setRestitution(0.1)
+    RAPIER.ColliderDesc.cuboid((env.isReal || env.isFactory) ? 1200 : 400, 0.5, (env.isReal || env.isFactory) ? 1200 : 400)
+      .setTranslation(0, (env.isReal || env.isFactory) ? env.floorY : -5, 0).setFriction(0.9).setRestitution(0.1)
   );
 
   if (env.heightData) {
@@ -1022,10 +1197,10 @@ async function main() {
     }
   }
 
-  if (env.isReal) {
+  if (env.isReal || env.isFactory) {
     // Real area: four tall invisible walls at the edge of the downloaded square, so the drone can't leave the loaded data.
-    const hw = env.realHalf;
-    for (const [x, z, hx, hz] of [[0, -hw, hw, 0.5], [0, hw, hw, 0.5], [-hw, 0, 0.5, hw], [hw, 0, 0.5, hw]]) {
+    const wx = env.siteHalfX, wz = env.siteHalfZ;
+    for (const [x, z, hx, hz] of [[0, -wz, wx, 0.5], [0, wz, wx, 0.5], [-wx, 0, 0.5, wz], [wx, 0, 0.5, wz]]) {
       world.createCollider(RAPIER.ColliderDesc.cuboid(hx, 300, hz).setTranslation(x, 0, z).setFriction(0.3).setRestitution(0.1));
     }
   } else {
@@ -1080,7 +1255,7 @@ async function main() {
   const spawnY = (homePad ? homePad.position.y + 0.15 : 0) + SKID_DROP + 0.02;
   const body = world.createRigidBody(
     RAPIER.RigidBodyDesc.dynamic()
-      .setCcdEnabled(!!env.isReal)   // thin trimesh walls/roofs: stop a fast drone tunnelling through them
+      .setCcdEnabled(!!(env.isReal || env.isFactory))   // thin trimesh walls/roofs: stop a fast drone tunnelling through them
       .setTranslation(0, spawnY, 0)
       .setLinearDamping(ARMED_LINEAR_DAMPING)   // air drag: keeps translation from running away
       .setAngularDamping(2.5)  // keeps the airframe from spinning/wobbling
@@ -1102,6 +1277,47 @@ async function main() {
   };
   let missionGates = 0, missionCrashes = 0, prevSpeed = 0;
   const clearedGates = new Set();
+  /* ---- Factory training missions: gates flown in order, timer, impacts, valid-landing check, score, reset to last safe pose ---- */
+  const FM = env.isFactory ? FACTORY.missions[launchMode] : null;
+  let lastImpactT = -9, fmT0 = null, fmDone = null, fmResets = 0, fmSafe = null, fmSafeT = -9;
+  const fmBox = FM ? document.createElement('div') : null;
+  if (FM) {
+    fmBox.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:30;padding:6px 12px;border:1px solid rgba(47,216,255,.4);border-radius:6px;background:rgba(8,12,18,.72);color:#dff6ff;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;text-align:center;pointer-events:none;white-space:pre';
+    document.body.appendChild(fmBox);
+  }
+  const mmss = t => `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+  const fmScore = el => Math.max(0, Math.round(1000 - 50 * missionCrashes - 25 * fmResets - Math.max(0, el - FM.par)));
+  function fmTick(mp, speed) {   // called every physics step (fixed dt), so it does not depend on frame rate
+    if (!FM || fmDone) return;
+    if (fmT0 === null) { if (window.isFlying) fmT0 = simTime; else return; }   // the clock starts when you first arm
+    if (simTime - fmSafeT > 1 && !landed && aglReading >= 1.5 && speed <= 10 && simTime - lastImpactT > 1.5) {   // remember a safe place to come back to
+      const r = body.rotation();
+      fmSafe = { x: mp.x, y: mp.y, z: mp.z, yaw: new THREE.Euler().setFromQuaternion(new THREE.Quaternion(r.x, r.y, r.z, r.w), 'YXZ').y };
+      fmSafeT = simTime;
+    }
+    if (clearedGates.size === FM.gates.length && landed && speed < 0.6) {   // all gates in order, then a VALID landing (on the skids, slow) on the finish pad
+      const pd = FACTORY.pads[FM.finishPad];
+      if (Math.hypot(mp.x - pd[0], mp.z - pd[1]) <= 4) { const t = simTime - fmT0; fmDone = { time: t, score: fmScore(t) }; }
+    }
+  }
+  function fmReset() {   // R: back to the last safe pose (airborne, low speed, no recent impact), or the home pad if none yet
+    if (!FM || fmDone) return;
+    const q = fmSafe || { x: 0, y: HOVER_Y, z: 0, yaw: 0 };
+    resetDrone();
+    body.setTranslation({ x: q.x, y: q.y, z: q.z }, true);
+    body.setRotation({ x: 0, y: Math.sin(q.yaw / 2), z: 0, w: Math.cos(q.yaw / 2) }, true);
+    manualThrottle = 1 / build.twr;   // hold a hover so non-assisted builds don't drop straight after a reset
+    fmResets++;
+  }
+  function updateMissionBox() {
+    if (!FM) return;
+    const el = fmT0 === null ? 0 : (fmDone ? fmDone.time : simTime - fmT0), n = FM.gates.length, c = clearedGates.size;
+    gates.children.forEach((g, i) => { g.material.emissiveIntensity = i < c ? 0.15 : i === c ? 2.6 : 0.9; });   // next gate glows, cleared gates dim
+    const nxt = c < n ? `next gate ${c + 1}/${n}` : `gates done \u2192 land on ${FACTORY.pads[FM.finishPad][2]}`;
+    fmBox.textContent = fmDone
+      ? `MISSION COMPLETE \u00b7 score ${fmDone.score}\ntime ${mmss(fmDone.time)} \u00b7 impacts ${missionCrashes} \u00b7 resets ${fmResets} \u00b7 M = next mission`
+      : `${FM.label}\n${nxt} \u00b7 ${mmss(el)} \u00b7 impacts ${missionCrashes} \u00b7 resets ${fmResets}   [R reset \u00b7 M mode]`;
+  }
   const IMPACT_DROP_MPS = 4.5;   // a sudden speed loss bigger than this, in one physics step, counts as an impact
   const hold = new THREE.Vector2(), posInt = new THREE.Vector2();
   let batteryUsedWh = 0, drawW = 0, simTime = 0;
@@ -1433,7 +1649,7 @@ async function main() {
    * this raycast (once per rendered frame) is what actually hits building roofs too, and is what
    * the HUD's AGL figure and the on-screen beam are drawn from. ---- */
   const downRay = new THREE.Raycaster();
-  const sensorTargets = (env.isReal ? [landingPads] : [terrain, buildings, landingPads]).filter(Boolean);   // real mode: terrain height is analytic (the mesh has ~50k triangles)
+  const sensorTargets = (env.isReal ? [landingPads] : env.isFactory ? [buildings, landingPads] : [terrain, buildings, landingPads]).filter(Boolean);   // real mode: terrain height is analytic (the mesh has ~50k triangles)
   const beamGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
   const beam = new THREE.Line(beamGeo, new THREE.LineBasicMaterial({ color: 0x7fe8ff, transparent: true, opacity: 0.55 }));
   beam.frustumCulled = false;
@@ -1577,6 +1793,10 @@ async function main() {
       if (!e.repeat) { toggleArm(); lastDevice = 'keyboard'; }
     } else if (!e.repeat && e.code === 'KeyC') { cycleCamera();
     } else if (!e.repeat && e.code === 'KeyT') { toggleThermal();
+    } else if (!e.repeat && e.code === 'KeyR' && FM) { fmReset();
+    } else if (!e.repeat && e.code === 'KeyM' && FM) {
+      const modes = Object.keys(FACTORY.missions), u = new URL(window.location.href);   // switching mission reloads the page at the next mode
+      u.searchParams.set('mode', modes[(modes.indexOf(launchMode) + 1) % modes.length]); window.location.href = u.toString();
     } else if (CONTROL_KEYS.has(e.code)) {
       e.preventDefault();               // stop arrow keys scrolling the page
       keys.add(e.code); lastDevice = 'keyboard';
@@ -1672,14 +1892,15 @@ async function main() {
       const mp = body.translation(), mv = body.linvel();
       if (finite(mp.x, mp.y, mp.z, mv.x, mv.y, mv.z)) {
         const speed = Math.hypot(mv.x, mv.y, mv.z);
-        if (prevSpeed - speed > IMPACT_DROP_MPS) { missionCrashes++; }
+        if (prevSpeed - speed > IMPACT_DROP_MPS) { missionCrashes++; lastImpactT = simTime; }
         prevSpeed = speed;
         if (gates) {
           gates.children.forEach((gate, i) => {
-            if (clearedGates.has(i)) return;
+            if (clearedGates.has(i) || (FM && i !== clearedGates.size)) return;   // factory missions: gates must be flown in order
             if (gate.position.distanceTo(mp) < 2.2) { clearedGates.add(i); missionGates++; }
           });
         }
+        fmTick(mp, speed);
       }
     }
 
@@ -1896,6 +2117,7 @@ async function main() {
     hud.cam.textContent = CAM_NAMES[camMode] + (camMode === 2 ? ` ${Math.round(THREE.MathUtils.radToDeg(gimbalPitch))}°` : '') + (thermalOn ? ' · FLIR' : '');
     hud.gates.textContent = String(missionGates);
     hud.crashes.textContent = String(missionCrashes);
+    updateMissionBox();
     hud.btnThermal.classList.toggle('on', thermalOn);
   }
 
