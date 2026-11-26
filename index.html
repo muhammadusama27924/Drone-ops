@@ -273,6 +273,7 @@ button.launch:focus-visible{outline:2px solid var(--amber); outline-offset:2px;}
 </main>
 
 <div class="launchbar">
+  <label style="display:flex;gap:8px;align-items:center;margin:0 0 10px;font-size:13px;color:var(--ink);cursor:pointer"><input type="checkbox" id="sportChk"> Sport mode: faster and more agile (press X in flight to switch)</label>
   <div class="summary">Flying as <b id="sumCallsign">VIPER-1</b> on <b id="sumMap">Tactical City</b> with <b id="sumProp">10&Prime;</b> props</div>
   <button class="launch" id="launchBtn">Launch mission</button>
 </div>
@@ -553,6 +554,7 @@ button.launch:focus-visible{outline:2px solid var(--amber); outline-offset:2px;}
     var returnTo = window.location.origin + window.location.pathname;
     var query = 'pilot=' + encodeURIComponent(callsign) + '&map=' + selectedMap + '&props=' + slider.value +
       '&type=' + selectedType + '&return=' + encodeURIComponent(returnTo);
+    if (document.getElementById('sportChk').checked) query += '&sport=1';
     var toast = document.getElementById('toast');
     if (selectedMap === 'real') {
       // The boxes are what the pilot can see, so they are the truth at launch time. (Reading the stored

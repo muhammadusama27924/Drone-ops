@@ -241,6 +241,8 @@ const VEHICLE_SPEED        = 6;     // patrol vehicle speed (m/s)
 
 /* Absolute-throttle flight model */
 const IDLE_FLOOR  = 0.045;  // AirMode: idle power floor (4.5%) when armed with the throttle lever at 0
+const SPORT_TILT = 50 * Math.PI / 180;   // Sport mode: lean angle at full stick (default modes: 25 deg x the drone type's tilt multiplier)
+const SPORT_LINEAR_DAMPING = 0.35;       // Sport mode: much less air drag while armed, so it can really build speed (default 1.2)
 const ARMED_LINEAR_DAMPING = 1.2;   // body linear damping while armed (stable flight); near-zero when disarmed so a fall is gravity-driven
 const IDLE_RPM_VISUAL      = 0.35;  // visual prop speed at idle
 
@@ -1064,6 +1066,20 @@ async function main() {
    * when CONFIG.hdriUrl / CONFIG.mapModelUrl are left blank (the default).
    * ===================================================================== */
   const launchMode = Object.keys(FACTORY.missions).includes((launchParams.get('mode') || '').toLowerCase()) ? launchParams.get('mode').toLowerCase() : 'beginner';
+  let sportMode = launchParams.get('sport') === '1';   // Sport mode: higher lean angle + less air drag. Off unless asked for; X or gamepad B toggles it
+  const armedDamping = () => sportMode ? SPORT_LINEAR_DAMPING : ARMED_LINEAR_DAMPING;
+  const tiltEff = () => sportMode
+    ? Math.min(SPORT_TILT, build.twr * 0.85 > 1 ? Math.acos(1 / (build.twr * 0.85)) : 0)   // never more lean than the thrust can still hold
+    : build.tiltLimit * typePreset.tiltMult;
+  const sportBadge = document.createElement('div');
+  sportBadge.style.cssText = 'position:fixed;top:64px;left:50%;transform:translateX(-50%);z-index:31;padding:4px 12px;border-radius:6px;background:rgba(255,90,60,.88);color:#fff;font:bold 12px ui-monospace,Menlo,Consolas,monospace;pointer-events:none;display:none';
+  document.body.appendChild(sportBadge);
+  let sportBadgeT = 0;
+  function toggleSport() {
+    sportMode = !sportMode;
+    sportBadge.textContent = sportMode ? 'SPORT MODE ON \u00b7 X to switch off' : 'SPORT MODE OFF';
+    sportBadge.style.display = 'block'; clearTimeout(sportBadgeT); sportBadgeT = setTimeout(() => { sportBadge.style.display = 'none'; }, 2500);
+  }
   const env = await loadEnvironment(scene, renderer, sun, effectiveMap, { lat: realLat, lon: realLon, mode: launchMode });
   const { terrainHeight, terrain, buildings, landingPads, gates, sky } = env;
   if (env.isFactory) {
@@ -1793,6 +1809,7 @@ async function main() {
       if (!e.repeat) { toggleArm(); lastDevice = 'keyboard'; }
     } else if (!e.repeat && e.code === 'KeyC') { cycleCamera();
     } else if (!e.repeat && e.code === 'KeyT') { toggleThermal();
+    } else if (!e.repeat && e.code === 'KeyX') { toggleSport();
     } else if (!e.repeat && e.code === 'KeyR' && FM) { fmReset();
     } else if (!e.repeat && e.code === 'KeyM' && FM) {
       const modes = Object.keys(FACTORY.missions), u = new URL(window.location.href);   // switching mission reloads the page at the next mode
@@ -1842,7 +1859,7 @@ async function main() {
       if (btn && !prevArmBtn) toggleArm();                  // edge-triggered so holding doesn't flicker
       prevArmBtn = btn;
       const edge = (i, fn) => { const on = !!(pad.buttons[i] && pad.buttons[i].pressed); if (on && !padPrev[i]) fn(); padPrev[i] = on; };
-      edge(3, cycleCamera); edge(2, toggleThermal);   // Y, X
+      edge(3, cycleCamera); edge(2, toggleThermal); edge(1, toggleSport);   // Y, X
       gimbalPad = (pad.buttons[12] && pad.buttons[12].pressed ? 1 : 0) - (pad.buttons[13] && pad.buttons[13].pressed ? 1 : 0);
 
       padName = pad.id.replace(/\s*\(.*$/, '').replace(/^[0-9a-f]{4}-[0-9a-f]{4}-/i, '') || pad.id;
@@ -1965,7 +1982,7 @@ async function main() {
       const KV = 3.0;         // 1/s: how firmly vertical speed is pulled toward the commanded value
       const vzCmd = cmd.thr * VZ_MAX;
       const tiltProj = Math.max(Math.cos(pitchAngle) * Math.cos(rollAngle), 0.5);
-      const accelCmd = clamp(KV * (vzCmd - v.y) + ARMED_LINEAR_DAMPING * v.y, -0.6 * G, 0.6 * G);   // m/s^2, bounded
+      const accelCmd = clamp(KV * (vzCmd - v.y) + armedDamping() * v.y, -0.6 * G, 0.6 * G);   // m/s^2, bounded
       totalThrustMagnitude = clamp(build.mass * (G + accelCmd) / tiltProj, 0, build.maxThrust) * spin;
     }
 
@@ -2010,8 +2027,8 @@ async function main() {
      * horizontal position hold when centred -- altitude is always the pilot's own throttle, so
      * this only ever assists heading/position, never vertical speed. --- */
     const pitCmd = landed ? 0 : cmd.pit, rolCmd = landed ? 0 : cmd.rol;   // no leaning while sitting on the skids
-    const tanP = Math.tan(pitCmd * build.tiltLimit * typePreset.tiltMult);     // + = lean forward (nose down)
-    const tanR = Math.tan(rolCmd * build.tiltLimit * typePreset.tiltMult);     // + = lean right (right side down)
+    const tanP = Math.tan(pitCmd * tiltEff());     // + = lean forward (nose down)
+    const tanR = Math.tan(rolCmd * tiltEff());     // + = lean right (right side down)
     desiredUp.set(fwd.x * tanP - fwd.z * tanR, 1, fwd.z * tanP + fwd.x * tanR);   // right = (-fwd.z, 0, fwd.x)
     if (!typePreset.hoverAssist || landed || Math.hypot(pitCmd, rolCmd) > 0.02) {
       holdValid = false;                                 // pilot is steering (or we are parked): no position hold
@@ -2105,7 +2122,7 @@ async function main() {
     const groundSpeed = Math.hypot(lv.x, lv.z);
     const speed = Number.isFinite(groundSpeed) ? groundSpeed * 3.6 : 0;
     const climb = Number.isFinite(lv.y) ? lv.y : 0;
-    hud.spd.textContent = `${speed.toFixed(1)} km/h`;
+    hud.spd.textContent = `${speed.toFixed(1)} km/h${sportMode ? ' \u00b7 SPORT' : ''}`;
     hud.vs.textContent = `${climb >= 0 ? '+' : ''}${climb.toFixed(1)} m/s`;
     const drawRate = armed ? drawW * BATTERY_TIME_SCALE / 60 / build.usableWh * 100 : 0;   // %/min at the current draw
     const batteryLevel = batteryPercent();
@@ -2149,7 +2166,7 @@ async function main() {
       // g / damping = 9.81 / 1.2 ~= 8.2 m/s, which is exactly the "gentle glide down" that
       // wasn't supposed to happen). Drop damping to near-zero on disarm so gravity alone governs
       // the fall, and restore it on arm so flight stays stable.
-      body.setLinearDamping(armed ? ARMED_LINEAR_DAMPING : 0.05);
+      body.setLinearDamping(armed ? armedDamping() : 0.05);
       if (!armed) manualThrottle = 0;   // disarm: lever drops to zero, nothing to auto-hover back to
     }
     wasArmed = armed;
