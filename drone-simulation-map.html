@@ -307,8 +307,13 @@ const REAL = {
   IMAGERY_ZOOM: 17,
   MAX_TILES: 36,
   MAX_BUILDINGS: 3000,
-  OVERPASS_TIMEOUT_MS: 20000,   // per server; two servers are tried
-  OVERPASS: ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'],
+  OVERPASS_TIMEOUT_MS: 45000,   // per server
+  OVERPASS_STAGGER_MS: 4000,    // the next mirror also starts this long after the previous one (or at once if one fails)
+  // Public mirrors, tried together: main server, kumi.systems' successor, VK Maps, Japan test server (OSM wiki, 2026).
+  OVERPASS: ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter',
+             'https://maps.mail.ru/osm/tools/overpass/api/interpreter', 'https://overpass.osm.jp/api/interpreter'],
+  SMOOTH_CELLS: 6,              // terrain smoothing radius in grid cells (x 2 passes); 0 = raw data. URL: &smooth=0..20
+  MAX_ROAD_VERTS: 80000,
   terrainUrl: (z, x, y) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`,
   imageryUrl: (z, x, y) => `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`
 };
@@ -353,18 +358,24 @@ function makeElevationSampler(el) {
 
 /* Regular terrain grid over [-half, half]^2. Heights are relative to the centre point and blended to
  * flat near it, so the spawn pad sits level at y = 0. sampleLL may be null (flat ground). */
-function buildTerrainGrid(sampleLL, proj, half, N, r0, r1) {
+function buildTerrainGrid(sampleLL, proj, half, N, r0, r1, smoothCells) {
   const step = (2 * half) / N, V = N + 1;
   const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
   const h0 = sampleLL ? sampleLL(proj.lat0, proj.lon0) : 0;
   const heights = new Float32Array(V * V), positions = new Float32Array(V * V * 3);
   let minH = Infinity, maxH = -Infinity;
+  // 1) raw elevation relative to the spawn, 2) optional blur (removes building-sized bumps that urban elevation data contains), 3) flatten around the pad
+  const raw = new Float32Array(V * V);
   for (let j = 0; j < V; j++) for (let i = 0; i < V; i++) {
-    const x = -half + i * step, z = -half + j * step;
     let h = 0;
-    if (sampleLL) { const ll = proj.toLatLon(x, z); h = (sampleLL(ll.lat, ll.lon) - h0) * smooth(r0, r1, Math.hypot(x, z)); }
+    if (sampleLL) { const ll = proj.toLatLon(-half + i * step, -half + j * step); h = sampleLL(ll.lat, ll.lon) - h0; }
+    raw[j * V + i] = Number.isFinite(h) ? h : 0;
+  }
+  const base = smoothCells >= 1 ? blurGrid(raw, V, smoothCells, 2) : raw;
+  for (let j = 0; j < V; j++) for (let i = 0; i < V; i++) {
+    const x = -half + i * step, z = -half + j * step, k = j * V + i;
+    let h = sampleLL ? base[k] * smooth(r0, r1, Math.hypot(x, z)) : 0;
     if (!Number.isFinite(h)) h = 0;
-    const k = j * V + i;
     heights[k] = h; positions[k * 3] = x; positions[k * 3 + 1] = h; positions[k * 3 + 2] = z;
     if (h < minH) minH = h; if (h > maxH) maxH = h;
   }
@@ -437,7 +448,7 @@ function buildingHeight(tags, id) {
 function parseBuildingWays(json, proj, half, spawnClear, maxCount) {
   const out = [];
   for (const el of (json && json.elements) || []) {
-    if (el.type !== 'way' || !Array.isArray(el.geometry) || el.geometry.length < 4) continue;
+    if (el.type !== 'way' || !el.tags || !el.tags.building || !Array.isArray(el.geometry) || el.geometry.length < 4) continue;   // buildings only (the same answer also carries roads)
     let pts = el.geometry.map(g => { const p = proj.toLocal(g.lat, g.lon); return [p.x, p.z]; });
     const f = pts[0], l = pts[pts.length - 1];
     if (Math.abs(f[0] - l[0]) < 1e-6 && Math.abs(f[1] - l[1]) < 1e-6) pts.pop();
@@ -479,6 +490,75 @@ function buildBuildingsMesh(blds, heightAt) {
   return { positions: new Float32Array(pos), colors: new Float32Array(col), indices: new Uint32Array(idx), count: blds.length };
 }
 
+/* Box blur of a V x V grid, `passes` times with radius r cells (edges clamped). Two passes ~ a gaussian. */
+function blurGrid(a, V, r, passes) {
+  r = Math.min(40, Math.floor(r));
+  if (!(r >= 1)) return a;
+  const cl = k => Math.min(V - 1, Math.max(0, k)), W = 2 * r + 1;
+  let src = a;
+  for (let p = 0; p < passes; p++) {
+    const dst = new Float32Array(a.length), out = new Float32Array(a.length);
+    for (let j = 0; j < V; j++) {
+      let acc = 0; for (let i = -r; i <= r; i++) acc += src[j * V + cl(i)];
+      for (let i = 0; i < V; i++) { dst[j * V + i] = acc / W; acc += src[j * V + cl(i + r + 1)] - src[j * V + cl(i - r)]; }
+    }
+    for (let i = 0; i < V; i++) {
+      let acc = 0; for (let j = -r; j <= r; j++) acc += dst[cl(j) * V + i];
+      for (let j = 0; j < V; j++) { out[j * V + i] = acc / W; acc += dst[cl(j + r + 1) * V + i] - dst[cl(j - r) * V + i]; }
+    }
+    src = out;
+  }
+  return src;
+}
+
+/* OpenStreetMap highways -> flat ribbons draped on the terrain. highway=* -> [width m, colour]. */
+const ROAD_STYLE = {
+  motorway: [14, 0x3a3b3e], trunk: [14, 0x3a3b3e], primary: [11, 0x3c3e41], secondary: [9, 0x3e4044], tertiary: [8, 0x404246],
+  unclassified: [6, 0x45474b], residential: [6, 0x45474b], living_street: [5, 0x4d4f52], service: [4, 0x4b4d50],
+  pedestrian: [5, 0x9a958a], footway: [2, 0xb7b3a7], path: [1.6, 0xa89f8a], steps: [2, 0xa8a49a], cycleway: [2.5, 0x6f806f], track: [3, 0x8b7b5b]
+};
+function parseRoadWays(json, proj, half, maxPts) {
+  const out = [];
+  for (const el of (json && json.elements) || []) {
+    const t = el.tags;
+    if (el.type !== 'way' || !t || !t.highway || !Array.isArray(el.geometry) || el.geometry.length < 2) continue;
+    const st = ROAD_STYLE[String(t.highway).replace(/_link$/, '')];
+    if (!st) continue;
+    if (t.tunnel === 'yes' || t.tunnel === 'building_passage' || t.covered === 'yes') continue;   // underground: not visible from above
+    const pts = el.geometry.map(g => proj.toLocal(g.lat, g.lon)).filter(p => Number.isFinite(p.x) && Number.isFinite(p.z)).map(p => [p.x, p.z]);
+    const pieces = []; let cur = [];
+    for (const p of pts) { if (Math.abs(p[0]) <= half && Math.abs(p[1]) <= half) cur.push(p); else { if (cur.length > 1) pieces.push(cur); cur = []; } }
+    if (cur.length > 1) pieces.push(cur);
+    const wTag = Number(t.width), w = wTag > 0 && wTag < 40 ? wTag : st[0];
+    for (const pc of pieces) out.push({ pts: pc, w, color: st[1], d: Math.hypot(pc[0][0], pc[0][1]) });
+  }
+  out.sort((a, b) => a.d - b.d);
+  const kept = []; let n = 0;
+  for (const r of out) { if (n + r.pts.length > maxPts) break; n += r.pts.length; kept.push(r); }
+  return kept;
+}
+function buildRoadMesh(roads, heightAt, maxVerts) {
+  const pos = [], col = [], idx = []; let count = 0;
+  for (const r of roads) {
+    const P = [r.pts[0]];   // resample to <= 4 m steps so the ribbon follows the terrain
+    for (let i = 1; i < r.pts.length; i++) {
+      const a = r.pts[i - 1], b = r.pts[i], n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 4));
+      for (let k = 1; k <= n; k++) P.push([a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n]);
+    }
+    if (pos.length / 3 + P.length * 2 > maxVerts) break;
+    const lin = v => Math.pow(v / 255, 2.2), c = [lin((r.color >> 16) & 255), lin((r.color >> 8) & 255), lin(r.color & 255)], base = pos.length / 3, hw = r.w / 2;
+    for (let i = 0; i < P.length; i++) {
+      const p0 = P[Math.max(0, i - 1)], p1 = P[Math.min(P.length - 1, i + 1)];
+      let dx = p1[0] - p0[0], dz = p1[1] - p0[1]; const L = Math.hypot(dx, dz) || 1; dx /= L; dz /= L;
+      const nx = -dz, nz = dx;   // left of the direction of travel, seen from above
+      for (const sgn of [1, -1]) { const x = P[i][0] + nx * hw * sgn, z = P[i][1] + nz * hw * sgn; pos.push(x, heightAt(x, z) + 0.18, z); col.push(c[0], c[1], c[2]); }
+    }
+    for (let i = 0; i < P.length - 1; i++) { const a = base + i * 2; idx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3); }   // upward-facing
+    count++;
+  }
+  return { positions: new Float32Array(pos), colors: new Float32Array(col), indices: new Uint32Array(idx), count };
+}
+
 /* ---- network (browser only; each piece fails safe on its own) ---- */
 function loadImageCors(url) {
   return new Promise((res, rej) => {
@@ -489,19 +569,38 @@ function loadImageCors(url) {
     img.src = url;
   });
 }
-async function postOverpass(query, timeoutMs) {
-  let last = null;
-  for (const url of REAL.OVERPASS) {
-    try {
-      const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), timeoutMs);
+/* Asks several Overpass mirrors at once and takes the first good answer. A mirror that fails (HTTP error, timeout,
+ * or a "runtime error" remark with HTTP 200) immediately lets the next one start; the others start after `staggerMs`. */
+function postOverpass(query, timeoutMs, servers, staggerMs, fetchFn) {
+  servers = servers || REAL.OVERPASS; staggerMs = staggerMs == null ? REAL.OVERPASS_STAGGER_MS : staggerMs; fetchFn = fetchFn || fetch;
+  return new Promise((resolve, reject) => {
+    const errors = [], ctls = [], timers = [], started = servers.map(() => false);
+    let done = false, failed = 0;
+    const stop = () => { done = true; timers.forEach(clearTimeout); ctls.forEach(c => c.abort()); };
+    const launch = async (i) => {
+      if (done || started[i]) return;
+      started[i] = true;
+      const host = new URL(servers[i]).host, ctl = new AbortController(), t = setTimeout(() => ctl.abort(), timeoutMs);
+      ctls.push(ctl); timers.push(t);
       try {
-        const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'data=' + encodeURIComponent(query), signal: ctl.signal });
+        const r = await fetchFn(servers[i], { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'data=' + encodeURIComponent(query), signal: ctl.signal });
         if (!r.ok) throw new Error('HTTP ' + r.status);
-        return await r.json();
-      } finally { clearTimeout(timer); }     // always clear it, success or failure
-    } catch (e) { last = e; }
-  }
-  throw last || new Error('no Overpass server reachable');
+        const json = await r.json();
+        if (!json || !Array.isArray(json.elements)) throw new Error('unreadable reply');
+        if (json.remark && /runtime error|timed out|out of memory/i.test(json.remark)) throw new Error('server busy');
+        if (!done) { stop(); json.__server = host; resolve(json); }
+      } catch (e) {
+        if (done) return;
+        errors.push(host + ' ' + (e && e.name === 'AbortError' ? 'timed out' : ((e && e.message) || 'failed')));
+        failed++;
+        const nxt = started.indexOf(false);
+        if (nxt >= 0) launch(nxt);
+        else if (failed === servers.length) { stop(); reject(new Error(errors.join('; '))); }
+      } finally { clearTimeout(t); }
+    };
+    servers.forEach((_, i) => { if (i > 0) timers.push(setTimeout(() => launch(i), i * staggerMs)); });
+    launch(0);
+  });
 }
 async function fetchElevation(proj, half) {
   const R = tileRangeFor(proj, half, REAL.TERRAIN_ZOOM);
@@ -538,29 +637,39 @@ async function fetchImagery(proj, half) {
 /* Orchestrates the downloads. Never throws: returns what it could get plus plain-language status. */
 async function buildRealWorld(opts, progress) {
   const half = REAL.AREA_M / 2, proj = makeProjector(opts.lat, opts.lon);
-  const info = { terrain: 'flat (no elevation data)', imagery: 'none', buildings: 0, notes: [] };
+  const info = { terrain: 'flat (no elevation data)', imagery: 'none', buildings: 0, roads: 0, notes: [] };
   // All three downloads start at once (so a slow server doesn't add to the others); each one that
   // fails is reported and skipped on its own instead of failing the whole map.
   progress(22, 'Downloading elevation, satellite imagery and buildings');
-  const nw = proj.toLatLon(-half, -half), se = proj.toLatLon(half, half);
-  const query = `[out:json][timeout:25];way["building"](${se.lat},${nw.lon},${nw.lat},${se.lon});out geom;`;
+  const bbox = h => { const a = proj.toLatLon(-h, -h), b = proj.toLatLon(h, h); return `${b.lat},${a.lon},${a.lat},${b.lon}`; };
+  const mkQuery = h => `[out:json][timeout:60];(way["building"](${bbox(h)});way["highway"](${bbox(h)}););out geom qt;`;   // buildings + roads/paths in one answer
   const pElev = fetchElevation(proj, half).catch(e => { info.notes.push('elevation unavailable'); console.warn('[drone-sim] elevation failed:', e); return null; });
   const pImg = fetchImagery(proj, half).catch(e => { info.notes.push('imagery unavailable'); console.warn('[drone-sim] imagery failed:', e); return null; });
-  const pWays = postOverpass(query, REAL.OVERPASS_TIMEOUT_MS).catch(e => { info.notes.push('buildings unavailable'); console.warn('[drone-sim] buildings failed:', e); return null; });
+  const pWays = (async () => {   // whole area first; if every mirror fails, retry with just the central half-size square
+    try { const j = await postOverpass(mkQuery(half), REAL.OVERPASS_TIMEOUT_MS); info.notes.push('via ' + j.__server); return j; }
+    catch (e1) {
+      console.warn('[drone-sim] buildings/roads failed (full area):', e1);
+      try { const j = await postOverpass(mkQuery(half / 2), 25000); info.notes.push('servers busy: only the central ' + half + ' m of buildings and roads loaded, via ' + j.__server); return j; }
+      catch (e2) { console.warn('[drone-sim] buildings/roads failed (centre):', e2); info.notes.push('buildings and roads unavailable: ' + String(e2.message).slice(0, 170)); return null; }
+    }
+  })();
   const sampler = await pElev;
   if (sampler) info.terrain = 'real elevation';
   progress(40, 'Building terrain');
-  const grid = buildTerrainGrid(sampler, proj, half, REAL.GRID, REAL.FLATTEN_R0, REAL.FLATTEN_R1);
+  const smoothCells = Number.isFinite(opts.smooth) ? Math.max(0, Math.min(20, opts.smooth)) : REAL.SMOOTH_CELLS;
+  const grid = buildTerrainGrid(sampler, proj, half, REAL.GRID, REAL.FLATTEN_R0, REAL.FLATTEN_R1, smoothCells);
   progress(50, 'Waiting for satellite imagery');
   const imagery = await pImg;
   if (imagery) info.imagery = 'satellite';
-  progress(60, 'Waiting for buildings');
+  progress(60, 'Waiting for buildings and roads (up to a minute in dense cities)');
   const json = await pWays;
   const ways = json ? parseBuildingWays(json, proj, half, REAL.SPAWN_CLEAR, REAL.MAX_BUILDINGS) : [];
   progress(66, 'Extruding buildings');
   const bmesh = buildBuildingsMesh(ways, grid.heightAt);
   info.buildings = bmesh.count;
-  return { proj, grid, imagery, bmesh, info, half };
+  const rmesh = buildRoadMesh(json ? parseRoadWays(json, proj, half, 30000) : [], grid.heightAt, REAL.MAX_ROAD_VERTS);
+  info.roads = rmesh.count;
+  return { proj, grid, imagery, bmesh, rmesh, info, half };
 }
 /* ===== REAL-WORLD MAP DATA (end) ===== */
 
@@ -835,6 +944,15 @@ async function loadEnvironment(scene, renderer, sun, mapId, realOpts) {
       bm.userData.heat = 0.16;               // cold structural surface under FLIR
       buildings.add(bm);
       gltfColliderMeshes.push(bm);           // every building collides, walls and roofs
+    }
+    if (rw.rmesh.count > 0) {   // roads and paths: flat ribbons just above the ground (visual only, no physics, not in `buildings`)
+      const rgeo = new THREE.BufferGeometry();
+      rgeo.setAttribute('position', new THREE.BufferAttribute(rw.rmesh.positions, 3));
+      rgeo.setAttribute('color', new THREE.BufferAttribute(rw.rmesh.colors, 3));
+      rgeo.setIndex(new THREE.BufferAttribute(rw.rmesh.indices, 1));
+      rgeo.computeVertexNormals();
+      const rm = new THREE.Mesh(rgeo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, metalness: 0, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
+      rm.receiveShadow = true; scene.add(rm);
     }
     floorY = g.minH - 20;                    // safety floor below the lowest ground, not at a fixed y
   } else if (isFactory) {
@@ -1150,9 +1268,9 @@ async function main() {
     sportBadge.textContent = sportMode ? 'SPORT MODE ON \u00b7 X to switch off' : 'SPORT MODE OFF';
     sportBadge.style.display = 'block'; clearTimeout(sportBadgeT); sportBadgeT = setTimeout(() => { sportBadge.style.display = 'none'; }, 2500);
   }
-  const env = await loadEnvironment(scene, renderer, sun, effectiveMap, { lat: realLat, lon: realLon, mode: launchMode });
+  const env = await loadEnvironment(scene, renderer, sun, effectiveMap, { lat: realLat, lon: realLon, mode: launchMode, smooth: launchParams.has('smooth') ? Number(launchParams.get('smooth')) : undefined });
   const { terrainHeight, terrain, buildings, landingPads, gates, sky } = env;
-  pilotTag.textContent = (pilotTag.textContent ? pilotTag.textContent + ' \u00b7 ' : '') + 'build r8';   // shown in the HUD tag so you can tell which copy of the file your browser is running
+  pilotTag.textContent = (pilotTag.textContent ? pilotTag.textContent + ' \u00b7 ' : '') + 'build r9';   // shown in the HUD tag so you can tell which copy of the file your browser is running
   pilotTag.style.display = 'block';
   if (env.isFactory) {
     scene.fog.near = 220; scene.fog.far = 900;
@@ -1163,7 +1281,7 @@ async function main() {
     scene.fog.near = 350; scene.fog.far = 1600;     // a real place needs a much longer view distance
     const ri = env.realInfo;
     const where = realPlace || `${realLat.toFixed(4)}, ${realLon.toFixed(4)}`;
-    const status = `REAL WORLD: ${where} \u00b7 terrain: ${ri.terrain} \u00b7 imagery: ${ri.imagery} \u00b7 buildings: ${ri.buildings}` + (ri.notes.length ? ` (${ri.notes.join(', ')})` : '');
+    const status = `REAL WORLD: ${where} \u00b7 terrain: ${ri.terrain} \u00b7 imagery: ${ri.imagery} \u00b7 buildings: ${ri.buildings} \u00b7 roads: ${ri.roads}` + (ri.notes.length ? ` (${ri.notes.join(', ')})` : '');
     pilotTag.textContent = (pilotTag.textContent ? pilotTag.textContent + ' \u00b7 ' : '') + status;
     pilotTag.style.display = 'block';
     const attrib = document.createElement('div');
