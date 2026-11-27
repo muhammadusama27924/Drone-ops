@@ -1137,7 +1137,7 @@ async function main() {
    * ===================================================================== */
   const launchMode = Object.keys(FACTORY.missions).includes((launchParams.get('mode') || '').toLowerCase()) ? launchParams.get('mode').toLowerCase() : 'beginner';
   let sportMode = launchParams.get('sport') === '1';   // Sport mode: higher lean angle + less air drag. Off unless asked for; X or gamepad B toggles it
-  const armedDamping = () => sportMode ? SPORT_LINEAR_DAMPING : ARMED_LINEAR_DAMPING;
+  const armedDamping = () => sportMode ? SPORT_LINEAR_DAMPING : (typePreset.damping || ARMED_LINEAR_DAMPING);   // a drone type may set its own air drag (Commercial: 0.64 -> about 20 km/h cruise)
   const tiltEff = () => sportMode
     ? Math.min(SPORT_TILT, build.twr * 0.85 > 1 ? Math.acos(1 / (build.twr * 0.85)) : 0)   // never more lean than the thrust can still hold
     : build.tiltLimit * typePreset.tiltMult;
@@ -1553,11 +1553,11 @@ async function main() {
   // The drone TYPE picked on the portal selects a motor/battery preset; it is not
   // chosen separately in the simulator. Prop size (?props=) picks FRAMES directly.
   const DRONE_TYPES = {
-    // tiltMult/yawMult scale how far the airframe is ALLOWED to lean/turn (gentler for commercial);
+    // tiltMult/yawMult scale how far the airframe is ALLOWED to lean/turn (gentler for commercial); damping (optional) overrides the air drag;
     // throttleRateMult slows how fast the throttle lever itself can move (smoother power delivery);
     // hoverAssist turns on auto-hover: releasing the stick cancels vertical drift instead of needing
     // constant manual throttle, the way a real GPS/barometer-assisted commercial drone behaves.
-    commercial: { motor: 1, battery: 2, label: 'Commercial',    tiltMult: 0.55, yawMult: 0.5, throttleRateMult: 0.6, hoverAssist: true  },
+    commercial: { motor: 1, battery: 2, label: 'Commercial',    tiltMult: 0.8, damping: 0.64, yawMult: 0.5, throttleRateMult: 0.6, hoverAssist: true  },
     fpv:        { motor: 1, battery: 1, label: 'FPV Freestyle', tiltMult: 1.0,  yawMult: 1.0, throttleRateMult: 1.0, hoverAssist: false },
     racing:     { motor: 2, battery: 0, label: 'Racing FPV',    tiltMult: 1.0,  yawMult: 1.0, throttleRateMult: 1.0, hoverAssist: false },
     kamikaze:   { motor: 2, battery: 0, label: 'FPV Kamikaze',  tiltMult: 1.0,  yawMult: 1.0, throttleRateMult: 1.0, hoverAssist: false }
