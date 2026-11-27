@@ -1137,7 +1137,7 @@ async function main() {
    * ===================================================================== */
   const launchMode = Object.keys(FACTORY.missions).includes((launchParams.get('mode') || '').toLowerCase()) ? launchParams.get('mode').toLowerCase() : 'beginner';
   let sportMode = launchParams.get('sport') === '1';   // Sport mode: higher lean angle + less air drag. Off unless asked for; X or gamepad B toggles it
-  const armedDamping = () => sportMode ? SPORT_LINEAR_DAMPING : (typePreset.damping || ARMED_LINEAR_DAMPING);   // a drone type may set its own air drag (Commercial: 0.64 -> about 20 km/h cruise)
+  const armedDamping = () => sportMode ? SPORT_LINEAR_DAMPING : (typePreset.damping || ARMED_LINEAR_DAMPING);   // a drone type may set its own air drag (Commercial 0.64 -> about 20 km/h; Racing 0.37 -> about 40 km/h)
   const tiltEff = () => sportMode
     ? Math.min(SPORT_TILT, build.twr * 0.85 > 1 ? Math.acos(1 / (build.twr * 0.85)) : 0)   // never more lean than the thrust can still hold
     : build.tiltLimit * typePreset.tiltMult;
@@ -1152,7 +1152,7 @@ async function main() {
   }
   const env = await loadEnvironment(scene, renderer, sun, effectiveMap, { lat: realLat, lon: realLon, mode: launchMode });
   const { terrainHeight, terrain, buildings, landingPads, gates, sky } = env;
-  pilotTag.textContent = (pilotTag.textContent ? pilotTag.textContent + ' \u00b7 ' : '') + 'build r7';   // shown in the HUD tag so you can tell which copy of the file your browser is running
+  pilotTag.textContent = (pilotTag.textContent ? pilotTag.textContent + ' \u00b7 ' : '') + 'build r8';   // shown in the HUD tag so you can tell which copy of the file your browser is running
   pilotTag.style.display = 'block';
   if (env.isFactory) {
     scene.fog.near = 220; scene.fog.far = 900;
@@ -1561,7 +1561,7 @@ async function main() {
     // constant manual throttle, the way a real GPS/barometer-assisted commercial drone behaves.
     commercial: { motor: 1, battery: 2, label: 'Commercial',    tiltMult: 0.8, damping: 0.64, yawMult: 0.5, throttleRateMult: 0.6, hoverAssist: true  },
     fpv:        { motor: 1, battery: 1, label: 'FPV Freestyle', tiltMult: 1.0,  yawMult: 1.0, throttleRateMult: 1.0, hoverAssist: false },
-    racing:     { motor: 2, battery: 0, label: 'Racing FPV',    tiltMult: 1.0,  yawMult: 1.0, throttleRateMult: 1.0, hoverAssist: false },
+    racing:     { motor: 2, battery: 0, label: 'Racing FPV',    tiltMult: 1.0,  damping: 0.37, yawMult: 1.0, throttleRateMult: 1.0, hoverAssist: false },
     kamikaze:   { motor: 2, battery: 0, label: 'FPV Kamikaze',  tiltMult: 1.0,  yawMult: 1.0, throttleRateMult: 1.0, hoverAssist: false }
   };
   const requestedType = (launchParams.get('type') || 'fpv').trim().toLowerCase();
