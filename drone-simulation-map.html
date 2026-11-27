@@ -1152,6 +1152,8 @@ async function main() {
   }
   const env = await loadEnvironment(scene, renderer, sun, effectiveMap, { lat: realLat, lon: realLon, mode: launchMode });
   const { terrainHeight, terrain, buildings, landingPads, gates, sky } = env;
+  pilotTag.textContent = (pilotTag.textContent ? pilotTag.textContent + ' \u00b7 ' : '') + 'build r7';   // shown in the HUD tag so you can tell which copy of the file your browser is running
+  pilotTag.style.display = 'block';
   if (env.isFactory) {
     scene.fog.near = 220; scene.fog.far = 900;
     pilotTag.textContent = (pilotTag.textContent ? pilotTag.textContent + ' \u00b7 ' : '') + 'REFINERY + EARTHWORKS TRAINING SITE (fictional) \u00b7 400 x 350 m';
