@@ -564,12 +564,13 @@ async function buildRealWorld(opts, progress) {
 }
 /* ===== REAL-WORLD MAP DATA (end) ===== */
 
-/* ===== FACTORY + EARTHWORKS TRAINING MAP (begin) =====
+/* ===== REFINERY + EARTHWORKS TRAINING MAP (begin) =====
  * A FICTIONAL site, 400 x 350 m, metres. Origin (0,0) = home pad on the open flight field; -Z is north.
- * Everything below is data-driven from FACTORY and has no browser dependencies (testable in Node).
+ * Data-driven from FACTORY below; the maths has no browser dependencies, so it is testable in Node.
  *   open flight field: around the origin (flat)        earthworks + trenches: x 80..200, z -90..10
- *   factory hall: x -170..-50, z -135..-55             recovery / emergency area: x 80..200, z 20..100
- * Terrain collision = a static trimesh built from the exact vertices that are drawn (same safe path as the real-world map). */
+ *   refinery: cooling towers z -125, columns z -78, pipe racks A (z -100) and B (x -100), tank farm x -155..-123, z 20..116
+ * Terrain collision = a static trimesh built from the exact vertices that are drawn (same safe path as the real-world map).
+ * Refinery collision = simple boxes and cylinders (never the decorative triangles). Roads are painted only (flat ground). */
 const FACTORY = {
   HALF_X: 200, HALF_Z: 175, CELL: 2.5,
   trenches: [   // w = floor width, slope = horizontal run of each wall, pts = [x, z, depth]; depth 0 at an end = shallow entry/exit ramp
@@ -578,28 +579,29 @@ const FACTORY = {
     { id: 'C-bay', w: 14, slope: 5, pts: [[104, -62, 2.5], [122, -62, 3]] },
     { id: 'D-link', w: 5, slope: 5, pts: [[132, -52, 4], [122, -62, 3]] }
   ],
-  hall: { x: -110, z: -95, w: 120, d: 80, h: 18, t: 0.5, doors: { S: { c: -110, w: 14, h: 9 }, E: { c: -95, w: 10, h: 8 } },
-    interior: [[-140, 0.8, -95, 2, 1.6, 36], [-80, 0.8, -95, 2, 1.6, 36], [-160, 1.2, -125, 3, 2.4, 1.2], [-60, 1.2, -125, 3, 2.4, 1.2], [-155, 2, -65, 1.2, 4, 10], [-65, 2, -65, 1.2, 4, 10]] },
-  blocks: [
-    { id: 'warehouse', x: -120, z: 50, w: 70, d: 45, h: 14, mat: 'wall' },
-    { id: 'workshop', x: -40, z: 110, w: 45, d: 30, h: 8, mat: 'wall' },
-    { id: 'admin', x: -30, z: -111, w: 30, d: 18, h: 8, mat: 'office' },
-    { id: 'guardhouse', x: 20, z: 150, w: 6, d: 5, h: 3.2, mat: 'office' },
-    { id: 'roof-access', x: -160, z: -125, w: 8, d: 8, h: 4, y: 18.6, mat: 'wall' }
+  // Refinery, all on flat ground (|x| <= 172, |z| <= 148).
+  roads: [{ x0: -170, z0: -52, x1: 78, z1: -52, w: 10 }, { x0: -28, z0: -148, x1: -28, z1: 148, w: 10 }],
+  towers: [[-130, -125], [-95, -125], [-60, -125]],                                   // cooling towers (profile: see towerRadius)
+  columns: [[-155, -78, 40, 2.6], [-140, -78, 40, 2.6], [-125, -78, 40, 2.6]],        // distillation columns [x, z, height, radius]
+  racks: [{ id: 'A', x0: -165, z0: -100, x1: -12, z1: -100, h: 9 },                   // E-W pipe rack, crosses the N-S road
+          { id: 'B', x0: -100, z0: -60, x1: -100, z1: 130, h: 10 }],                  // N-S pipe rack, crosses the E-W road
+  tanks: [[-155, 20, 10, 12], [-123, 20, 10, 10], [-155, 52, 10, 14], [-123, 52, 10, 12],
+          [-155, 84, 10, 10], [-123, 84, 10, 12], [-155, 116, 10, 12], [-123, 116, 10, 14]],   // [x, z, radius, height]
+  pads: [[0, 0, 'Home pad'], [110, 52, 'Emergency landing'], [88, -80, 'Earthworks pad'], [-123, 84, 'Tank-top pad', 12]],
+  gates: [   // [x, z, height above local ground]; missions below pick them by index and fly them in order
+    [40, -40, 4], [60, 10, 4], [20, 45, 4], [-40, 30, 4],                   // 0-3: open field
+    [-100, -20, 4], [-100, 28, 4], [-100, 76, 4],                           // 4-6: along the pipe-rack B corridor (7 m between the legs, 8.7 m under the pipes)
+    [108, -20, 3.2], [132, -41, 3.3], [156, -63, 3],                        // 7-9: trench run
+    [-35, -105, 14],                                                         // 10: fly-by of the cooling towers
+    [-100, 106, 5],                                                          // 11: end of the rack-B corridor
+    [-139, 36, 6], [-139, 100, 6],                                           // 12-13: the 12 m lane between the tank rows
+    [-123, 84, 18]                                                           // 14: approach gate over the tank-top pad
   ],
-  pads: [[0, 0, 'Home pad'], [110, 52, 'Emergency landing'], [88, -80, 'Earthworks pad'], [-75, -110, 'Hall roof pad', 18.6]],
-  gates: [   // [x, z, height above local ground], in flying order: open field -> hall (south door, aisle, east door) -> trench
-    [40, -40, 4], [60, 10, 4], [20, 45, 4], [-40, 30, 4],
-    [-110, -55, 5], [-110, -95, 5], [-50, -95, 4.5],
-    [108, -20, 3.2], [132, -41, 3.3], [156, -63, 3],
-    [-45, -45, 8], [-178, -50, 8], [-178, -140, 8], [-40, -142, 8],   // 10-13: circuit around the outside of the hall
-    [-75, -110, 22]                                                     // 14: approach gate above the roof pad
-  ],
-  // gates = indices into FACTORY.gates, flown IN ORDER; then land on pads[finishPad]. par = target seconds (time over par costs score).
+  // gates = indices into gates, flown IN ORDER; then land on pads[finishPad]. par = target seconds (time over par costs score).
   missions: {
     beginner: { label: 'BEGINNER \u00b7 open-field circuit, land on the home pad', gates: [0, 1, 2, 3], finishPad: 0, par: 150 },
-    intermediate: { label: 'INTERMEDIATE \u00b7 hall perimeter, trench run, roof landing', gates: [10, 11, 12, 13, 7, 8, 9, 14], finishPad: 3, par: 420 },
-    advanced: { label: 'ADVANCED \u00b7 through the hall, trench, roof, then the emergency pad', gates: [4, 5, 6, 7, 8, 9, 14], finishPad: 1, par: 480 }
+    intermediate: { label: 'INTERMEDIATE \u00b7 tower fly-by, pipe-rack corridor, trench run, tank-top landing', gates: [10, 4, 5, 6, 11, 7, 8, 9, 14], finishPad: 3, par: 420 },
+    advanced: { label: 'ADVANCED \u00b7 rack corridor, tank lanes, trench, tank top, then the emergency pad', gates: [4, 5, 6, 12, 13, 7, 8, 9, 14], finishPad: 1, par: 480 }
   }
 };
 
@@ -618,7 +620,7 @@ function factoryHeightFn() {
   };
   return (x, z) => {
     const edge = Math.min(hx - Math.abs(x), hz - Math.abs(z));
-    let h = fbm2(x, z) * 12 * (1 - sm(6, 26, edge));          // rugged hills only in the outer band; the inside is flat
+    let h = fbm2(x, z) * 12 * (1 - sm(6, 26, edge)) * sm(0, 10, edge);          // rugged hills only in the outer band; the inside is flat
     let carve = 0, berm = 0;
     for (const t of FACTORY.trenches) {
       const n = nearest(t.pts, x, z), half = t.w / 2;
@@ -670,28 +672,50 @@ function factoryColors(g) {   // dirt walls, gravel floors, soil berms, dry grou
   return col;
 }
 
-/* Solid boxes [cx, cy, cz, sx, sy, sz, material] for the hall shell (door openings are real gaps), its columns and
- * machinery, and the other buildings. Each one is both drawn and used as a physics collider. */
-function factoryBlocks(groundAt) {
-  const H = FACTORY.hall, out = [], x0 = H.x - H.w / 2, x1 = H.x + H.w / 2, z0 = H.z - H.d / 2, z1 = H.z + H.d / 2, t = H.t;
-  const wall = (axis, fixed, a0, a1, door) => {
-    const put = (u0, u1, y0, y1) => {
-      if (u1 - u0 < 0.01 || y1 - y0 < 0.01) return;
-      const u = (u0 + u1) / 2, y = (y0 + y1) / 2;
-      out.push(axis === 'x' ? [u, y, fixed, u1 - u0, y1 - y0, t, 'wall'] : [fixed, y, u, t, y1 - y0, u1 - u0, 'wall']);
-    };
-    if (!door) return put(a0, a1, 0, H.h);
-    const d0 = door.c - door.w / 2, d1 = door.c + door.w / 2;
-    put(a0, d0, 0, H.h); put(d1, a1, 0, H.h); put(d0, d1, door.h, H.h);   // left part, right part, header over the opening
-  };
-  wall('x', z0, x0, x1, null); wall('x', z1, x0, x1, H.doors.S); wall('z', x0, z0, z1, null); wall('z', x1, z0, z1, H.doors.E);
-  out.push([H.x, H.h + 0.3, H.z, H.w + 1, 0.6, H.d + 1, 'roof']);
-  for (const [cx, cy, cz, sx, sy, sz] of H.interior) out.push([cx, cy, cz, sx, sy, sz, 'machine']);
-  for (const x of [-150, -130, -90, -70]) for (const z of [-115, -75]) out.push([x, H.h / 2, z, 1.2, H.h, 1.2, 'steel']);
-  for (const b of FACTORY.blocks) out.push([b.x, groundAt(b.x, b.z) + (b.y || 0) + b.h / 2, b.z, b.w, b.h, b.d, b.mat]);
+/* Everything solid in the refinery, as simple shapes.
+ * boxes: [cx, cy, cz, sx, sy, sz, kind]   cyls: [cx, cy, cz, halfHeight, radius] */
+const TOWER = { h: 42, seg: 3 };
+function towerRadius(y) { return 9 + 5 * ((y - 24) / 24) ** 2; }   // cooling-tower profile: 14 m at the base, 9 m at the throat, 11.8 m at the lip
+function rackStations(R) {   // support frames every ~16 m, skipping the places where the rack crosses a road
+  const ew = R.z0 === R.z1, len = Math.hypot(R.x1 - R.x0, R.z1 - R.z0), n = Math.ceil(len / 16), out = [];
+  for (let i = 0; i <= n; i++) {
+    const x = R.x0 + (R.x1 - R.x0) * i / n, z = R.z0 + (R.z1 - R.z0) * i / n;
+    const onRoad = FACTORY.roads.some(rd => rd.x0 === rd.x1 ? (ew && Math.abs(x - rd.x0) < rd.w / 2 + 4) : (!ew && Math.abs(z - rd.z0) < rd.w / 2 + 4));
+    if (!onRoad) out.push({ x, z });
+  }
   return out;
 }
-/* ===== FACTORY + EARTHWORKS TRAINING MAP (end) ===== */
+function factoryColliders() {
+  const boxes = [], cyls = [];
+  for (const [x, z] of FACTORY.towers) for (let y = 0; y < TOWER.h; y += TOWER.seg)
+    cyls.push([x, y + TOWER.seg / 2, z, TOWER.seg / 2, (towerRadius(y) + towerRadius(y + TOWER.seg)) / 2]);   // stacked rings follow the curved profile
+  for (const [x, z, h, r] of FACTORY.columns) cyls.push([x, h / 2, z, h / 2, r]);
+  for (const [x, z, r, h] of FACTORY.tanks) cyls.push([x, h / 2, z, h / 2, r]);
+  for (const R of FACTORY.racks) {
+    const ew = R.z0 === R.z1, len = Math.hypot(R.x1 - R.x0, R.z1 - R.z0), cx = (R.x0 + R.x1) / 2, cz = (R.z0 + R.z1) / 2;
+    for (const s of rackStations(R)) {
+      for (const o of [-3.5, 3.5]) boxes.push(ew ? [s.x, (R.h - 0.7) / 2, s.z + o, 0.6, R.h - 0.7, 0.6, 'leg'] : [s.x + o, (R.h - 0.7) / 2, s.z, 0.6, R.h - 0.7, 0.6, 'leg']);
+      boxes.push(ew ? [s.x, R.h - 0.95, s.z, 0.6, 0.5, 7.6, 'beam'] : [s.x, R.h - 0.95, s.z, 7.6, 0.5, 0.6, 'beam']);
+    }
+    boxes.push(ew ? [cx, R.h, cz, len, 1.4, 4.4, 'pipe'] : [cx, R.h, cz, 4.4, 1.4, len, 'pipe']);   // the three pipes as one box
+  }
+  return { boxes, cyls };
+}
+/* Visual-only desert mountains in a ring around the site (no collision). */
+function factoryMountainHeight(x, z) {
+  const up = Math.min(1, Math.max(0, (Math.hypot(x, z) - 430) / 220));
+  return Math.max(0, fbm2(x * 0.2, z * 0.2) - 0.3) * 260 * up * up * (3 - 2 * up);
+}
+function factoryMountainMesh() {
+  const na = 96, nr = 8, pos = [], col = [], idx = [];
+  for (let j = 0; j <= nr; j++) for (let i = 0; i <= na; i++) {
+    const a = i / na * 2 * Math.PI, r = 430 + j / nr * 700, x = r * Math.cos(a), z = r * Math.sin(a), h = factoryMountainHeight(x, z), s = 0.75 + 0.5 * Math.min(1, h / 90);
+    pos.push(x, h - 0.05, z); col.push(0.62 * s, 0.52 * s, 0.37 * s);
+  }
+  for (let j = 0; j < nr; j++) for (let i = 0; i < na; i++) { const a = j * (na + 1) + i, b = a + 1, c = a + na + 1, d = c + 1; idx.push(a, b, c, b, d, c); }
+  return { positions: new Float32Array(pos), colors: new Float32Array(col), indices: new Uint32Array(idx) };
+}
+/* ===== REFINERY + EARTHWORKS TRAINING MAP (end) ===== */
 
 
 /* Loads (or procedurally builds) the sky and terrain, and scatters obstacles,
@@ -881,6 +905,7 @@ async function loadEnvironment(scene, renderer, sun, mapId, realOpts) {
 
   /* ---- Procedural buildings: boxes the drone can collide with (walls) and land on (roofs) ---- */
   const buildingBoxes = [];   // { x, z, hx, hy, hz } for the physics pass in main()
+  const buildingCylinders = [];   // { x, y, z, hh, r }: tanks, towers, columns (vertical cylinders)
   function addBuilding(x, z, w, h, d, ry = 0) {
     const mat = new THREE.MeshStandardMaterial({ color: 0x6b7280, roughness: 0.8, metalness: 0.05 });
     const b = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
@@ -934,24 +959,69 @@ async function loadEnvironment(scene, renderer, sun, mapId, realOpts) {
     const eb = FACTORY.pads[1];   // tall translucent beacon over the emergency landing pad, visible from anywhere on the site
     const beacon = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, 70, 8, 1, true), new THREE.MeshBasicMaterial({ color: 0xff5a3c, transparent: true, opacity: 0.4, depthWrite: false }));
     beacon.position.set(eb[0], 35, eb[1]); scene.add(beacon);
-    const M = {
-      wall: new THREE.MeshStandardMaterial({ color: 0x8e99a5, roughness: 0.65, metalness: 0.4 }),
-      roof: new THREE.MeshStandardMaterial({ color: 0x59636e, roughness: 0.6, metalness: 0.45 }),
-      steel: new THREE.MeshStandardMaterial({ color: 0x3f4a55, roughness: 0.5, metalness: 0.6 }),
-      machine: new THREE.MeshStandardMaterial({ color: 0xd98a2b, roughness: 0.55, metalness: 0.3 }),
-      office: new THREE.MeshStandardMaterial({ color: 0xb9b4aa, roughness: 0.8, metalness: 0.05 })
-    };
-    for (const [cx, cy, cz, sx, sy, sz, key] of factoryBlocks(terrainHeight)) {
-      const m = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), M[key] || M.wall);
-      m.position.set(cx, cy, cz); m.castShadow = m.receiveShadow = true; m.userData.heat = 0.16;
-      buildings.add(m);
-      buildingBoxes.push({ x: cx, y: cy, z: cz, hx: sx / 2, hy: sy / 2, hz: sz / 2, ry: 0 });
+    const mk = (c, r, m) => new THREE.MeshStandardMaterial({ color: c, roughness: r, metalness: m });
+    const MAT = { steel: mk(0x565c63, 0.55, 0.6), pipe: mk(0x474c44, 0.6, 0.55), tank: mk(0xcdc8ba, 0.75, 0.25), rim: mk(0x6b6e6a, 0.7, 0.4), white: mk(0xe2dfd6, 0.85, 0.05), band: mk(0x8d5b49, 0.85, 0.05) };
+    MAT.white.side = THREE.DoubleSide; MAT.band.side = THREE.DoubleSide;
+    const add = (mesh, heat = 0.16) => { mesh.castShadow = mesh.receiveShadow = true; mesh.userData.heat = heat; buildings.add(mesh); return mesh; };
+    const col = factoryColliders();
+    for (const [cx, cy, cz, sx, sy, sz] of col.boxes) buildingBoxes.push({ x: cx, y: cy, z: cz, hx: sx / 2, hy: sy / 2, hz: sz / 2, ry: 0 });
+    for (const [cx, cy, cz, hh, r] of col.cyls) buildingCylinders.push({ x: cx, y: cy, z: cz, hh, r });
+    // Pipe racks: legs + cross beams as ONE instanced draw call, then three pipes along each rack.
+    const frame = col.boxes.filter(b => b[6] !== 'pipe');
+    const im = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), MAT.steel, frame.length), m4 = new THREE.Matrix4(), q0 = new THREE.Quaternion();
+    frame.forEach((b, i) => { m4.compose(new THREE.Vector3(b[0], b[1], b[2]), q0, new THREE.Vector3(b[3], b[4], b[5])); im.setMatrixAt(i, m4); });
+    im.frustumCulled = false; add(im);
+    for (const R of FACTORY.racks) {
+      const ew = R.z0 === R.z1, len = Math.hypot(R.x1 - R.x0, R.z1 - R.z0);
+      for (const o of [-1.5, 0, 1.5]) {
+        const p = new THREE.Mesh(new THREE.CylinderGeometry(0.7, 0.7, len, 14), MAT.pipe);
+        if (ew) { p.rotation.z = Math.PI / 2; p.position.set((R.x0 + R.x1) / 2, R.h, R.z0 + o); }
+        else { p.rotation.x = Math.PI / 2; p.position.set(R.x0 + o, R.h, (R.z0 + R.z1) / 2); }
+        add(p, 0.3);
+      }
     }
-    const H = FACTORY.hall;   // concrete floor: visual only (the ground under it is flat at y = 0, so landings and AGL keep working)
-    const floor = new THREE.Mesh(new THREE.PlaneGeometry(H.w, H.d), new THREE.MeshStandardMaterial({ color: 0x77777a, roughness: 0.9, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
-    floor.rotation.x = -Math.PI / 2; floor.position.set(H.x, 0.02, H.z); floor.receiveShadow = true; floor.userData.heat = 0.1;
-    scene.add(floor);
-    for (const [lx, lz] of [[-130, -95], [-90, -95]]) { const l = new THREE.PointLight(0xfff1d6, 350, 60, 2); l.position.set(lx, 15, lz); scene.add(l); }
+    for (const [x, z, r, h] of FACTORY.tanks) {   // storage tanks: flat tops (the tank-top pad sits on one), rim flush with the collider top
+      add(new THREE.Mesh(new THREE.CylinderGeometry(r, r, h, 36), MAT.tank)).position.set(x, h / 2, z);
+      add(new THREE.Mesh(new THREE.CylinderGeometry(r + 0.25, r + 0.25, 0.5, 36), MAT.rim), 0.2).position.set(x, h - 0.25, z);
+    }
+    for (const [x, z, h, r] of FACTORY.columns) {   // distillation columns with three platforms
+      add(new THREE.Mesh(new THREE.CylinderGeometry(r, r * 0.9, h, 20), MAT.steel)).position.set(x, h / 2, z);
+      for (const y of [10, 20, 30]) add(new THREE.Mesh(new THREE.CylinderGeometry(r + 1.1, r + 1.1, 0.25, 20), MAT.rim), 0.2).position.set(x, y, z);
+    }
+    const prof = []; for (let y = 0; y <= TOWER.h + 0.01; y += 3) prof.push(new THREE.Vector2(towerRadius(y), y));
+    const sc = document.createElement('canvas'); sc.width = sc.height = 64; const sg = sc.getContext('2d'), gr = sg.createRadialGradient(32, 32, 2, 32, 32, 31);
+    gr.addColorStop(0, 'rgba(255,255,255,0.9)'); gr.addColorStop(1, 'rgba(255,255,255,0)'); sg.fillStyle = gr; sg.fillRect(0, 0, 64, 64);
+    const steamTex = new THREE.CanvasTexture(sc);
+    for (const [x, z] of FACTORY.towers) {   // cooling towers (lathe profile), a coloured band near the top, two soft steam puffs
+      add(new THREE.Mesh(new THREE.LatheGeometry(prof, 40), MAT.white), 0.25).position.set(x, 0, z);
+      const band = new THREE.Mesh(new THREE.CylinderGeometry(towerRadius(38) + 0.06, towerRadius(35) + 0.06, 3, 40, 1, true), MAT.band);
+      band.position.set(x, 36.5, z); buildings.add(band);
+      for (const [dx, dy, sz2] of [[0, 50, 26], [4, 62, 34]]) {
+        const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: steamTex, transparent: true, opacity: 0.5, depthWrite: false }));
+        sp.scale.set(sz2, sz2, 1); sp.position.set(x + dx, dy, z); scene.add(sp);
+      }
+    }
+    // Roads: flat painted ribbons (not physics, not in `buildings`, so the altitude sensor still reads the ground).
+    const rc = document.createElement('canvas'); rc.width = 128; rc.height = 256; const rg = rc.getContext('2d');
+    rg.fillStyle = '#3a3b3d'; rg.fillRect(0, 0, 128, 256);
+    for (let i = 0; i < 1800; i++) { const v = 40 + Math.random() * 40 | 0; rg.fillStyle = `rgb(${v},${v},${v + 2})`; rg.fillRect(Math.random() * 128, Math.random() * 256, 1.5, 1.5); }
+    rg.fillStyle = '#d8d6cc'; rg.fillRect(6, 0, 3, 256); rg.fillRect(119, 0, 3, 256);
+    for (let y = 0; y < 256; y += 64) rg.fillRect(62, y, 4, 32);
+    const roadTex = new THREE.CanvasTexture(rc); roadTex.wrapS = roadTex.wrapT = THREE.RepeatWrapping; roadTex.colorSpace = THREE.SRGBColorSpace; roadTex.anisotropy = 8;
+    FACTORY.roads.forEach((rd, i) => {
+      const ns = rd.x0 === rd.x1, len = Math.hypot(rd.x1 - rd.x0, rd.z1 - rd.z0), tex = roadTex.clone();
+      tex.needsUpdate = true; tex.repeat.set(1, len / 20);
+      const geo = new THREE.PlaneGeometry(rd.w, len); geo.rotateX(-Math.PI / 2);
+      const road = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ map: tex, roughness: 0.95, polygonOffset: true, polygonOffsetFactor: -1 - i, polygonOffsetUnits: -1 - i }));
+      road.rotation.y = ns ? 0 : Math.PI / 2; road.position.set((rd.x0 + rd.x1) / 2, 0.03, (rd.z0 + rd.z1) / 2); road.receiveShadow = true; scene.add(road);
+    });
+    // Desert floor + mountain ring: visual only, beyond the playable edge.
+    const desert = new THREE.Mesh(new THREE.CircleGeometry(1150, 48), new THREE.MeshStandardMaterial({ color: 0xb59f7a, roughness: 1 }));
+    desert.rotation.x = -Math.PI / 2; desert.position.y = -0.05; scene.add(desert);
+    const mm = factoryMountainMesh(), mgeo = new THREE.BufferGeometry();
+    mgeo.setAttribute('position', new THREE.BufferAttribute(mm.positions, 3)); mgeo.setAttribute('color', new THREE.BufferAttribute(mm.colors, 3));
+    mgeo.setIndex(new THREE.BufferAttribute(mm.indices, 1)); mgeo.computeVertexNormals();
+    scene.add(new THREE.Mesh(mgeo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1 })));
   } else if (isReal) {
     addPad(0, 0, 'Home pad');   // the terrain is flattened to y = 0 around here, so the pad sits level
   } else {
@@ -988,7 +1058,7 @@ async function loadEnvironment(scene, renderer, sun, mapId, realOpts) {
   await tick();
   overlay.classList.add('hidden');
 
-  return { terrainHeight, terrain, buildings, buildingBoxes, landingPads, gates, sky, heightData, gltfColliderMeshes, isReal, isFactory, floorY, realInfo, realHalf: REAL.AREA_M / 2, siteHalfX: isFactory ? FACTORY.HALF_X : REAL.AREA_M / 2, siteHalfZ: isFactory ? FACTORY.HALF_Z : REAL.AREA_M / 2 };
+  return { terrainHeight, terrain, buildings, buildingBoxes, buildingCylinders, landingPads, gates, sky, heightData, gltfColliderMeshes, isReal, isFactory, floorY, realInfo, realHalf: REAL.AREA_M / 2, siteHalfX: isFactory ? FACTORY.HALF_X : REAL.AREA_M / 2, siteHalfZ: isFactory ? FACTORY.HALF_Z : REAL.AREA_M / 2 };
 }
 
 /* All setup runs after the WASM physics module has been initialised. */
@@ -1084,7 +1154,7 @@ async function main() {
   const { terrainHeight, terrain, buildings, landingPads, gates, sky } = env;
   if (env.isFactory) {
     scene.fog.near = 220; scene.fog.far = 900;
-    pilotTag.textContent = (pilotTag.textContent ? pilotTag.textContent + ' \u00b7 ' : '') + 'FACTORY + EARTHWORKS TRAINING SITE (fictional) \u00b7 400 x 350 m';
+    pilotTag.textContent = (pilotTag.textContent ? pilotTag.textContent + ' \u00b7 ' : '') + 'REFINERY + EARTHWORKS TRAINING SITE (fictional) \u00b7 400 x 350 m';
     pilotTag.style.display = 'block';
   }
   if (env.isReal) {
@@ -1247,6 +1317,10 @@ async function main() {
         .setTranslation(b.x, b.y, b.z).setRotation({ x: 0, y: Math.sin(b.ry / 2), z: 0, w: Math.cos(b.ry / 2) })
         .setFriction(0.8).setRestitution(0.1)
     );
+  }
+
+  for (const c of env.buildingCylinders) {   // vertical cylinders (refinery tanks, towers, columns)
+    world.createCollider(RAPIER.ColliderDesc.cylinder(c.hh, c.r).setTranslation(c.x, c.y, c.z).setFriction(0.8).setRestitution(0.1));
   }
 
   // Landing pad colliders: the flat ground collider is a plain slab at y = 0, but each pad's
