@@ -1,7 +1,7 @@
 /* Tunable constants, drone specs (frames, motors, batteries) and the spec calculator. */
 
 /* Shown in the HUD tag so you can tell which copy of the site your browser is running. */
-export const VERSION = '0.9.0';
+export const VERSION = '0.10.0';
 
 /* ---------- Tunables ---------- */
 export const ARM_LENGTH  = 1.3;    // centre -> motor (m)

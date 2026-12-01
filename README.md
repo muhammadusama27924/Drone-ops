@@ -16,6 +16,7 @@ Mission Control (`index.html`) and a browser drone simulator (`drone-simulation-
 | `src/realworld.ts` | Real World map: elevation, satellite imagery, buildings, roads |
 | `src/refinery.ts` | Refinery + Earthworks map: layout, terrain, colliders, mountains |
 | `src/environment.ts` | Builds sky, terrain, buildings, pads and gates for the chosen map |
+| `src/audio.ts` | Synthesised sound: motor whine, prop wash, wind, impacts (no audio files) |
 | `src/main.ts` | Physics, flight controller, HUD, cameras, missions |
 | `tests/` | Automatic tests (geometry, missions, flight speeds, wiring) |
 | `drone-simulation-map-single.html` | Frozen single-file copy that works by double-click (no updates) |
@@ -42,6 +43,8 @@ Modules do not load when you double-click the HTML file. Serve the folder instea
 
 Commands: `npm run check` (type check only), `npm run build`, `npm test`.
 
+Optional real-browser check of the sound (needs Playwright and Chromium): `node tests/browser/audio-render.mjs`
+
 ## Automatic checks (free)
 
 `.github/workflows/ci.yml` runs the type check, build and tests on every upload to a public GitHub repository. A green tick means everything passed.
@@ -50,5 +53,6 @@ Commands: `npm run check` (type check only), `npm run build`, `npm test`.
 
 - Real World map options: add `&smooth=0` (raw terrain) up to `&smooth=20` (flatter) to the URL.
 - Sport mode: press X in flight (or tick the box in Mission Control).
+- Sound: press N (or the Sound button) to switch it on or off; your choice is remembered. Browsers only allow sound after a key press or click, so it starts when you arm.
 - In the refinery map: R resets to the last safe spot, M switches mission.
 - `src/shims.d.ts` stands in for the Three.js and Rapier type definitions. If you run `npm install three @types/three`, delete its `three` lines to get full type checking.

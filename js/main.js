@@ -5,6 +5,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import RAPIER from 'rapier';
+import { SimAudio } from './audio.js';
 import { AIR_DENSITY, ARMED_LINEAR_DAMPING, ARM_LENGTH, BATTERIES, BATTERY_TIME_SCALE, COLD_HEAT, DEADZONE, DEFAULT_BUILD, DISCHARGE_EFF, EXPO, FIXED_DT, FRAMES, G, GIMBAL_RATE, HOVER_Y, IDLE_FLOOR, IDLE_POWER_W, IDLE_RPM_VISUAL, LAND_BAND, MANUAL_THROTTLE_RATE, MAP_SIZE, MAX_SPIN, MAX_TILT, MAX_YAW_RATE, MOTORS, PLAY_RADIUS, SKID_DROP, SPORT_LINEAR_DAMPING, SPORT_TILT, VEHICLE_SPEED, WALL_HEIGHT, computeSpecs, VERSION } from './config.js';
 import { loadEnvironment } from './environment.js';
 import { FACTORY } from './refinery.js';
@@ -485,7 +486,8 @@ async function main() {
             hoverW: specs.hoverW, usableWh: specs.energyWh * DISCHARGE_EFF, cdA: 0.012 * S * S, // cdA: drag area for wind
             authority: clamp((specs.twr - 1) / 3, 0.35, 1),
             tiltLimit: specs.twr * 0.85 > 1 ? Math.min(MAX_TILT, Math.acos(1 / (specs.twr * 0.85))) : 0,
-            torqueLimit: 0.35 * maxThrust * 0.707 * armLen
+            torqueLimit: 0.35 * maxThrust * 0.707 * armLen,
+            propIn: frame.sizeIn // prop diameter: sets the pitch of the motor sound
         };
         batteryUsedWh = 0; // a fresh pack goes in with every build change
         renderSpecs(sel, specs);
@@ -853,6 +855,9 @@ async function main() {
         else if (!e.repeat && e.code === 'KeyT') {
             toggleThermal();
         }
+        else if (!e.repeat && e.code === 'KeyN') {
+            toggleSound();
+        }
         else if (!e.repeat && e.code === 'KeyX') {
             toggleSport();
         }
@@ -964,6 +969,7 @@ async function main() {
                 if (prevSpeed - speed > IMPACT_DROP_MPS) {
                     missionCrashes++;
                     lastImpactT = simTime;
+                    audio.impact(prevSpeed - speed);
                 }
                 prevSpeed = speed;
                 if (gates) {
@@ -1140,7 +1146,7 @@ async function main() {
     const hud = { armed: $('armed'), armedText: $('armedText'), dotL: $('dotL'), dotR: $('dotR'),
         thr: $('tThr'), alt: $('tAlt'), altNow: $('tAltNow'), agl: $('tAgl'), dev: $('tDev'), btn: $('toggle'),
         spd: $('tSpd'), vs: $('tVs'), bat: $('tBat'), hdg: $('tHdg'), cam: $('tCam'),
-        btnCam: $('btnCam'), btnThermal: $('btnThermal'),
+        btnCam: $('btnCam'), btnThermal: $('btnThermal'), btnSound: $('btnSound'),
         gates: $('tGates'), crashes: $('tCrashes'), btnReturn: $('btnReturn') };
     // Send session stats back to Mission Control so the pilot's profile can add them in.
     // A local sim (file://) CAN navigate out to the hosted portal (https://) -- just not the
@@ -1157,7 +1163,37 @@ async function main() {
         url.searchParams.set('minutes', flightMinutes);
         window.location.href = url.toString();
     });
-    for (const [btn, fn] of [[hud.btnCam, cycleCamera], [hud.btnThermal, toggleThermal]]) {
+    /* ---- Sound: synthesised by audio.ts. Browsers only allow audio after a key press or click, so it wakes on the first one. ---- */
+    const audio = new SimAudio();
+    let soundOn = true;
+    try {
+        soundOn = localStorage.getItem('droneops.sound') !== 'off';
+    }
+    catch (e) { /* storage blocked: keep the default */ }
+    audio.setEnabled(soundOn);
+    function showSoundState() { if (hud.btnSound) {
+        hud.btnSound.classList.toggle('on', soundOn);
+        hud.btnSound.textContent = soundOn ? 'Sound on (N)' : 'Sound off (N)';
+    } }
+    function toggleSound() {
+        soundOn = !soundOn;
+        audio.setEnabled(soundOn);
+        if (soundOn)
+            audio.resume();
+        try {
+            localStorage.setItem('droneops.sound', soundOn ? 'on' : 'off');
+        }
+        catch (e) { /* ignore */ }
+        showSoundState();
+    }
+    showSoundState();
+    window.addEventListener('keydown', () => audio.resume());
+    window.addEventListener('pointerdown', () => audio.resume());
+    document.addEventListener('visibilitychange', () => { if (document.hidden)
+        audio.suspend();
+    else
+        audio.resume(); }); // no buzzing from a background tab
+    for (const [btn, fn] of [[hud.btnCam, cycleCamera], [hud.btnThermal, toggleThermal], [hud.btnSound, toggleSound]].filter(([b]) => b)) {
         btn.addEventListener('click', () => { fn(); btn.blur(); });
     }
     const TRAVEL = 42; // dot travel in px (gimbal is 96px)
@@ -1263,6 +1299,8 @@ async function main() {
         for (const rotor of drone.userData.rotors) {
             rotor.rotation.y += rotor.userData.direction * MAX_SPIN * rotorRpm * dt;
         }
+        const lv = body.linvel();
+        audio.update({ rpm: rotorRpm, throttle: clamp(thrustPct / 100, 0, 1), airspeed: Math.hypot(lv.x, lv.y, lv.z), propInches: build.propIn });
         updateTargets(dt);
         updateThermalTemps(dt);
         updateHUD(pad);
